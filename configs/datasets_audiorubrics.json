@@ -1,0 +1,8 @@
+{
+  "AVQA": "/shared/avqa/train_with_rubrics.json",
+  "AVQA_tmp": "/tmp/avqa/train_with_rubrics.json",
+  "ImageQA": "/tmp/image_qa/train.json",
+  "VideoQA": "/tmp/video_qa/train.json",
+  "VideoR1": "/tmp/Video-R1-data/Video-R1-260k.json",
+  "clotho": "/mnt/sdc/gongyipu/latentrubric_v13/datasets/clotho_mc_train.json"
+}

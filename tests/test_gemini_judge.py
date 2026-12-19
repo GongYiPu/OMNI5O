@@ -1,0 +1,93 @@
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from omni5o.gemini_judge import (
+    DEFAULT_GEMINI_MODEL,
+    GeminiJudgeClient,
+    _parse_json_safe,
+    combine_decoupled_scores,
+)
+from omni5o.rubric_pool import SEED_RUBRICS
+
+
+class TestGeminiJudge(unittest.TestCase):
+    def test_parse_json_and_fences(self):
+        raw = "<think>reasoning</think>\n```json\n{\"scores\": [0.9, 0.2]}\n```"
+        self.assertEqual(_parse_json_safe(raw), {"scores": [0.9, 0.2]})
+
+    def test_decoupled_combination(self):
+        self.assertAlmostEqual(combine_decoupled_scores(1.0, 0.0, lam=0.3), 0.7)
+        self.assertAlmostEqual(combine_decoupled_scores(0.8, 0.4, lam=0.3), 0.68)
+
+    def test_payload_builders_native_and_openai(self):
+        with tempfile.TemporaryDirectory() as td:
+            wav = Path(td) / "sample.wav"
+            wav.write_bytes(b"RIFFdummywavdata")
+            client = GeminiJudgeClient(api_keys=["k1", "k2"])
+            self.assertEqual(client.model, DEFAULT_GEMINI_MODEL)
+
+            gp = client.build_gemini_payload("Judge this", [str(wav)])
+            self.assertEqual(gp["contents"][0]["parts"][0]["inlineData"]["mimeType"], "audio/wav")
+            self.assertEqual(gp["contents"][0]["parts"][1]["text"], "Judge this")
+            self.assertEqual(gp["generationConfig"]["thinkingConfig"]["thinkingLevel"], "LOW")
+
+            op = client.build_openai_payload("Judge this", [str(wav)])
+            self.assertEqual(op["model"], DEFAULT_GEMINI_MODEL)
+            self.assertEqual(op["messages"][0]["content"][0]["type"], "input_audio")
+            self.assertEqual(op["reasoning_effort"], "low")
+
+    def test_prompt_decoupling_no_ch2_in_factuality(self):
+        client = GeminiJudgeClient(api_keys=["k1"])
+        fact_p = client.build_factuality_prompt("What sound?", ["<think>a dog</think><answer>A</answer>"])
+        self.assertNotIn("z_all", fact_p)
+        self.assertNotIn("Audio-Bottleneck", fact_p)
+
+        intuition = {
+            "l_mid": 9,
+            "z_all": "A dog barking outdoors",
+            "z_focus": "A dog barking loudly",
+            "z_speech": "",
+            "kept_spans": [(0.2, 0.8)],
+        }
+        proc_p = client.build_process_prompt("What sound?", ["<think>dog bark</think><answer>A</answer>"], intuition, SEED_RUBRICS)
+        self.assertIn("A dog barking outdoors", proc_p)
+        self.assertIn("A dog barking loudly", proc_p)
+        self.assertIn("R1", proc_p)
+        self.assertNotIn("Pre-Answer Option Entropy", proc_p)
+        self.assertIn("Asymmetric Judging Rule", proc_p)
+        self.assertIn("deeper-layer refinement", proc_p)
+        self.assertNotIn("z_speech", proc_p)
+
+        intuition["z_speech"] = "Speaker says open the door"
+        proc_p2 = client.build_process_prompt("What words?", ["<think>door</think><answer>B</answer>"], intuition, SEED_RUBRICS)
+        self.assertIn("Speaker says open the door", proc_p2)
+
+    def test_score_process_batch_and_fallback(self):
+        client = GeminiJudgeClient(api_keys=["k1"], max_retries=1)
+        intuition = {"l_mid": 9, "z_all": "rain", "z_focus": "rain", "z_speech": "", "kept_spans": []}
+        fake_resp = {
+            "verdicts": [
+                {"id": "C1", "rubrics": {"R1": "Yes", "R2": "Yes", "R3": "Yes", "R4": "Yes"}, "score": 0.9, "note": "grounded"},
+                {"id": "C2", "rubrics": {"R1": "No", "R2": "No", "R3": "No", "R4": "No"}, "score": 0.1, "note": "prior guess"},
+            ]
+        }
+        with patch.object(client, "_call_json", return_value=fake_resp):
+            scores, notes = client.score_process_batch("", "Weather?", ["c1", "c2"], intuition, SEED_RUBRICS)
+        self.assertAlmostEqual(scores[0], 0.95)
+        self.assertAlmostEqual(scores[1], 0.05)
+        self.assertEqual(notes, ["grounded", "prior guess"])
+
+        with patch.object(client, "_call_json", return_value=None):
+            fb_scores, fb_notes = client.score_process_batch("", "Weather?", ["c1", "c2"], intuition, SEED_RUBRICS)
+        self.assertEqual(fb_scores, [0.5, 0.5])
+        self.assertEqual(fb_notes, ["", ""])
+
+
+if __name__ == "__main__":
+    unittest.main()

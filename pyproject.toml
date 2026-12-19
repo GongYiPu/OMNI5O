@@ -1,0 +1,31 @@
+[project]
+name = "omni5o"
+version = "0.1.0"
+description = "OMNI5O: Minimal-change Latent Audio-Bottleneck + Decoupled Gemini-3.1-Pro Dynamic Rubric GRPO for Qwen2.5-Omni-7B"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "accelerate>=1.2.1",
+    "datasets>=3.2.0",
+    "deepspeed==0.15.4",
+    "einops>=0.8.0",
+    "huggingface-hub[cli]>=0.19.2",
+    "librosa>=0.10.2",
+    "numpy>=1.26.4",
+    "openai>=1.50.0",
+    "packaging>=23.0",
+    "peft>=0.12.0",
+    "pillow>=10.2.0",
+    "qwen-omni-utils[decord]",
+    "requests>=2.31.0",
+    "rouge-score>=0.1.2",
+    "safetensors>=0.3.3",
+    "scipy>=1.13.0",
+    "sentencepiece>=0.1.99",
+    "soundfile>=0.12.1",
+    "torch==2.6.0",
+    "torchaudio==2.6.0",
+    "torchvision>=0.20.0",
+    "transformers",
+    "trl==0.14.0",
+]

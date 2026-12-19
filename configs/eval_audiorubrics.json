@@ -1,0 +1,26 @@
+{
+  "name": "audiorubrics_eval",
+  "modality": "audio",
+  "pool": false,
+  "vllm_args": "--max-model-len 8192 --enforce-eager --allowed-local-media-path /",
+  "eval": [
+    {
+      "name": "MMAU",
+      "input": "${AUDIO_EVAL}/MMAU-test-mini/MMAU-test-mini-meta.jsonl",
+      "media_dir": "${AUDIO_EVAL}/MMAU-test-mini/audio",
+      "answer_type": "mc"
+    },
+    {
+      "name": "MMAR",
+      "input": "${AUDIO_EVAL}/MMAR/annotation/MMAR-meta.jsonl",
+      "media_dir": "${AUDIO_EVAL}/MMAR/audio",
+      "answer_type": "mc"
+    },
+    {
+      "name": "MMSU",
+      "input": "${MMSU_INPUT}",
+      "media_dir": "${MMSU_AUDIO}",
+      "answer_type": "mc"
+    }
+  ]
+}

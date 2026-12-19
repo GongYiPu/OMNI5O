@@ -1,0 +1,381 @@
+"""OMNI5O Gemini-3.1-Pro Judge & Offline Rubric Synthesizer (Methods 3A & 3B).
+
+Supports both:
+  - JUDGE_BACKEND=gemini (default): Native Google GenAI REST API (`generateContent`
+    with inlineData base64 WAV audio), using `GEMINI_API_KEYS` or `GEMINI_API_KEY`.
+  - JUDGE_BACKEND=openai: OpenAI-compatible chat completions proxy endpoint
+    (`GEMINI_BASE_URL` / `OPENAI_BASE_URL`) using `input_audio` base64 WAV.
+
+Implements Method 3A strict scoring-time decoupling:
+  - Factuality head (`score_factuality_batch`): sees ONLY clean raw audio + Q + Ans
+    (zero Ch2 caption contamination, preserving ~0.93+ factual accuracy).
+  - Process/Grounding head (`score_process_batch`): sees raw audio + <think> +
+    Ch2 `(z_all, z_focus, [z_speech])` + active Dynamic Rubric Pool R_t.
+"""
+from __future__ import annotations
+
+import base64
+import functools
+import itertools
+import json
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+
+DEFAULT_GEMINI_MODEL = "gemini-3.1-pro-preview"
+DEFAULT_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
+_THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
+_ANSWER_RE = re.compile(r"<answer>\s*(.*?)\s*</answer>", re.DOTALL | re.IGNORECASE)
+
+
+def _strip_code_fences(text: str) -> str:
+    txt = (text or "").strip()
+    txt = txt.rsplit("</think>", 1)[-1].strip()
+    txt = re.sub(r"^```(?:json)?\s*", "", txt)
+    txt = re.sub(r"\s*```\s*$", "", txt)
+    return txt.strip()
+
+
+def _parse_json_safe(text: str) -> Optional[Dict[str, Any]]:
+    cleaned = _strip_code_fences(text)
+    if not cleaned:
+        return None
+    try:
+        val = json.loads(cleaned)
+        return val if isinstance(val, dict) else None
+    except Exception:
+        m = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+        if m:
+            try:
+                val = json.loads(m.group(0))
+                return val if isinstance(val, dict) else None
+            except Exception:
+                return None
+    return None
+
+
+@functools.lru_cache(maxsize=64)
+def _audio_b64_and_mime(audio_path: str) -> Tuple[str, str]:
+    p = Path(audio_path)
+    data = p.read_bytes()
+    b64 = base64.b64encode(data).decode("ascii")
+    ext = p.suffix.lower().lstrip(".")
+    mime = {"mp3": "audio/mp3", "flac": "audio/flac", "ogg": "audio/ogg", "m4a": "audio/mp4"}.get(ext, "audio/wav")
+    return b64, mime
+
+
+def _extract_think(text: str, limit: int = 1200) -> str:
+    m = _THINK_RE.search(text or "")
+    s = (m.group(1) if m else (text or "")).strip()
+    return (s[:limit] + " ...[truncated]") if len(s) > limit else s
+
+
+def _extract_answer(text: str) -> str:
+    m = _ANSWER_RE.search(text or "")
+    return m.group(1).strip() if m else ""
+
+
+def combine_decoupled_scores(s_fact: float, s_proc: float, lam: float = 0.3) -> float:
+    """Pareto-optimal Method 3A combination: (1 - lam) * s_fact + lam * s_proc."""
+    lam = max(0.0, min(1.0, float(lam)))
+    return (1.0 - lam) * float(s_fact) + lam * float(s_proc)
+
+
+class GeminiJudgeClient:
+    """Multi-key client for Gemini-3.1-Pro multimodal audio judging & rubric updates."""
+
+    def __init__(
+        self,
+        model: Optional[str] = None,
+        backend: Optional[str] = None,
+        api_keys: Optional[Sequence[str]] = None,
+        base_url: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
+        timeout: int = 90,
+        max_retries: int = 4,
+    ):
+        self.model = model or os.environ.get("JUDGE_MODEL") or DEFAULT_GEMINI_MODEL
+        self.backend = (backend or os.environ.get("JUDGE_BACKEND") or "gemini").lower()
+        self.reasoning_effort = reasoning_effort if reasoning_effort is not None else os.environ.get("JUDGE_REASONING", "low")
+        if api_keys is not None:
+            keys = [k.strip() for k in api_keys if k and k.strip()]
+        else:
+            raw = os.environ.get("GEMINI_API_KEYS", "") or os.environ.get("GEMINI_API_KEY", "") or os.environ.get("OPENAI_API_KEY", "")
+            keys = [k.strip() for k in raw.split(",") if k.strip()]
+        self.api_keys = keys or [""]
+        self._key_cycle = itertools.cycle(self.api_keys)
+        self._key_lock = threading.Lock()
+        self.base_url = (
+            base_url
+            or os.environ.get("GEMINI_API_BASE")
+            or os.environ.get("GEMINI_BASE_URL")
+            or (DEFAULT_GEMINI_BASE if self.backend == "gemini" else "https://generativelanguage.googleapis.com/v1beta/openai/")
+        ).rstrip("/")
+        self.timeout = int(timeout)
+        self.max_retries = int(max_retries)
+
+    def _next_key(self) -> str:
+        with self._key_lock:
+            return next(self._key_cycle)
+
+    def build_gemini_payload(self, prompt_text: str, audio_paths: Sequence[str] = ()) -> Dict[str, Any]:
+        """Build native Google GenAI `generateContent` JSON payload with inline WAV bytes."""
+        parts: List[Dict[str, Any]] = []
+        for ap in audio_paths:
+            if ap and Path(ap).is_file():
+                b64, mime = _audio_b64_and_mime(str(ap))
+                parts.append({"inlineData": {"mimeType": mime, "data": b64}})
+        parts.append({"text": prompt_text})
+        gen_cfg: Dict[str, Any] = {"temperature": 0.0, "responseMimeType": "application/json"}
+        eff = (self.reasoning_effort or "").strip().lower()
+        if eff:
+            if "gemini-3" in self.model:
+                gen_cfg["thinkingConfig"] = {"thinkingLevel": eff.upper()}
+            elif "gemini-2.5" in self.model:
+                budgets = {"low": 1024, "medium": 4096, "high": 8192}
+                if eff in budgets:
+                    gen_cfg["thinkingConfig"] = {"thinkingBudget": budgets[eff]}
+        return {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": gen_cfg,
+        }
+
+    def build_openai_payload(self, prompt_text: str, audio_paths: Sequence[str] = ()) -> Dict[str, Any]:
+        """Build OpenAI-compatible chat completions payload with `input_audio` WAV."""
+        content: List[Dict[str, Any]] = []
+        for ap in audio_paths:
+            if ap and Path(ap).is_file():
+                b64, mime = _audio_b64_and_mime(str(ap))
+                fmt = mime.split("/")[-1]
+                content.append({"type": "input_audio", "input_audio": {"data": b64, "format": fmt}})
+        content.append({"type": "text", "text": prompt_text})
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "temperature": 0,
+            "messages": [{"role": "user", "content": content}],
+        }
+        eff = (self.reasoning_effort or "").strip().lower()
+        if eff:
+            payload["reasoning_effort"] = eff
+        return payload
+
+    def _post_json(self, url: str, payload: Dict[str, Any], headers: Dict[str, str]) -> Dict[str, Any]:
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json", **headers}, method="POST")
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _call_json(self, prompt_text: str, audio_paths: Sequence[str] = ()) -> Optional[Dict[str, Any]]:
+        for attempt in range(self.max_retries):
+            key = self._next_key()
+            try:
+                if self.backend == "openai":
+                    url = f"{self.base_url}/chat/completions"
+                    payload = self.build_openai_payload(prompt_text, audio_paths)
+                    data = self._post_json(url, payload, {"Authorization": f"Bearer {key}"})
+                    txt = data["choices"][0]["message"]["content"]
+                else:
+                    url = f"{self.base_url}/models/{self.model}:generateContent?key={key}"
+                    payload = self.build_gemini_payload(prompt_text, audio_paths)
+                    data = self._post_json(url, payload, {})
+                    txt = data["candidates"][0]["content"]["parts"][0]["text"]
+                parsed = _parse_json_safe(txt)
+                if parsed is not None:
+                    return parsed
+            except (urllib.error.URLError, urllib.error.HTTPError, KeyError, IndexError, TimeoutError, ValueError):
+                pass
+            time.sleep(min(2.0 ** attempt, 8.0))
+        return None
+
+    # --- Method 3A: Decoupled Head 1 (Clean Raw-Audio Factuality) ------------
+
+    def build_factuality_prompt(self, question: str, completions: Sequence[str]) -> str:
+        """Factuality prompt sees ONLY raw audio + question + candidate answers (zero Ch2!)."""
+        lines = [
+            f"C{i}: [Answer: {_extract_answer(c) or '?'}] {_extract_think(c, 500)}"
+            for i, c in enumerate(completions, 1)
+        ]
+        cand_block = "\n".join(lines)
+        return (
+            "You are an objective audio factuality judge. Listen ONLY to the attached original audio and read the "
+            "question and candidate answers.\n"
+            f"[Question]: {question}\n\n"
+            f"[Candidate Responses]:\n{cand_block}\n\n"
+            f"Score each candidate C1..C{len(completions)} on factual correctness relative to the audio in [0.0, 1.0].\n"
+            "Return strict JSON (no markdown fences): {\"scores\": [float, ...]}"
+        )
+
+    def score_factuality_batch(
+        self,
+        audio_path: str,
+        question: str,
+        completions: Sequence[str],
+    ) -> List[float]:
+        n = len(completions)
+        if n == 0 or not audio_path:
+            return [0.5] * n
+        prompt = self.build_factuality_prompt(question, completions)
+        res = self._call_json(prompt, audio_paths=[audio_path])
+        scores = (res or {}).get("scores")
+        if isinstance(scores, list) and len(scores) == n:
+            try:
+                return [max(0.0, min(1.0, float(x))) for x in scores]
+            except (TypeError, ValueError):
+                pass
+        return [0.5] * n
+
+    # --- Method 3A: Decoupled Head 2 (Ch2 Intuition + Dynamic Rubric Process) --
+
+    def build_process_prompt(
+        self,
+        question: str,
+        completions: Sequence[str],
+        intuition: Dict[str, Any],
+        rubrics: Sequence[Dict[str, Any]],
+    ) -> str:
+        rubric_lines = "\n".join(
+            f"- {r['id']} ({r.get('title', '')}, w={float(r.get('weight', 0.0)):.2f}): {r['criterion']}"
+            for r in rubrics
+        )
+        speech_line = (
+            f"\n- L_mid On-Demand Speech Probe (z_speech): {intuition['z_speech']}"
+            if intuition.get("z_speech")
+            else ""
+        )
+        spans = intuition.get("kept_spans") or []
+        spans_str = ", ".join(f"[{s:.2f}s-{e:.2f}s]" for s, e in spans) if spans else "n/a"
+        ch2_block = (
+            f"[Student Internal L{intuition.get('l_mid', '?')} Audio-Bottleneck Readouts (Question-Free)]:\n"
+            f"- Full Audio Perception (z_all): {intuition.get('z_all', '')}\n"
+            f"- Attended Top-35% Focus (z_focus, spans {spans_str}): {intuition.get('z_focus', '')}"
+            f"{speech_line}"
+        )
+        cand_block = "\n\n".join(
+            f"--- C{i} [Answer: {_extract_answer(c) or '?'}] ---\n{_extract_think(c)}"
+            for i, c in enumerate(completions, 1)
+        )
+        return (
+            "You are an expert multimodal grounding and process-rubric judge. Listen to the attached original audio, "
+            "compare each candidate's <think> reasoning against the student's question-free L_mid audio-bottleneck "
+            "readouts, and grade EACH candidate C1..C"
+            f"{len(completions)} against the dynamic rubrics.\n"
+            "IMPORTANT (Asymmetric Judging Rule):\n"
+            "- Penalize any candidate whose <think> relies on guessing/stereotypes, hallucinates sounds absent from "
+            "the original audio, OR explicitly contradicts z_all/z_focus (e.g., denying a sound clearly heard in "
+            "z_all or claiming a conflicting sound source), even if its final letter looks plausible.\n"
+            "- Do NOT penalize a candidate solely because its <think> identifies finer-grained acoustic details that "
+            "ARE supported by the original audio even if the brief z_all/z_focus readout omitted them (valid "
+            "deeper-layer refinement).\n\n"
+            f"[Question]: {question}\n\n"
+            f"{ch2_block}\n\n"
+            f"[Active Dynamic Rubrics]:\n{rubric_lines}\n\n"
+            f"[Candidate Rollouts]:\n{cand_block}\n\n"
+            "For each candidate, return binary Yes/No per rubric ID and a process grounding score in [0.0, 1.0].\n"
+            "Return strict JSON (no fences):\n"
+            "{\"verdicts\": [{\"id\": \"C1\", \"rubrics\": {\"R1\": \"Yes|No\", ...}, \"score\": float, \"note\": \"<short>\"}, ...]}"
+        )
+
+    def score_process_batch(
+        self,
+        audio_path: str,
+        question: str,
+        completions: Sequence[str],
+        intuition: Dict[str, Any],
+        rubrics: Sequence[Dict[str, Any]],
+    ) -> Tuple[List[float], List[str]]:
+        n = len(completions)
+        if n == 0:
+            return [], []
+        prompt = self.build_process_prompt(question, completions, intuition, rubrics)
+        audios = [audio_path] if (audio_path and Path(audio_path).is_file()) else []
+        res = self._call_json(prompt, audio_paths=audios)
+        verdicts = (res or {}).get("verdicts")
+        if not isinstance(verdicts, list) or len(verdicts) != n:
+            return [0.5] * n, [""] * n
+
+        weights = {r["id"]: float(r.get("weight", 0.0)) for r in rubrics}
+        scores: List[float] = []
+        notes: List[str] = []
+        for item in verdicts:
+            if not isinstance(item, dict):
+                scores.append(0.5)
+                notes.append("")
+                continue
+            rmap = item.get("rubrics")
+            if isinstance(rmap, dict) and rmap and weights:
+                w_sum = sum(weights.get(k, 0.0) for k in rmap if str(v_yes := rmap[k]).strip().lower().startswith("y"))
+                # Blend weighted rubric pass rate with continuous judge score if provided
+                cont = item.get("score")
+                if cont is not None:
+                    try:
+                        s = 0.5 * w_sum + 0.5 * max(0.0, min(1.0, float(cont)))
+                    except (TypeError, ValueError):
+                        s = w_sum
+                else:
+                    s = w_sum
+            else:
+                try:
+                    s = max(0.0, min(1.0, float(item.get("score", 0.5))))
+                except (TypeError, ValueError):
+                    s = 0.5
+            scores.append(max(0.0, min(1.0, float(s))))
+            notes.append(str(item.get("note", ""))[:160])
+        return scores, notes
+
+    # --- Method 3B: Offline GT-Guided Failure Diagnosis & Rubric Synthesis ---
+
+    def build_rubric_update_prompt(
+        self,
+        hard_cases: Sequence[Dict[str, Any]],
+        current_rubrics: Sequence[Dict[str, Any]],
+        max_add: int = 2,
+        max_prune: int = 2,
+    ) -> str:
+        cur_block = "\n".join(
+            f"- {r['id']} ({r.get('category','')}, w={float(r.get('weight',0)):.2f}): {r.get('title','')}: {r['criterion']}"
+            for r in current_rubrics
+        )
+        case_lines = []
+        for idx, hc in enumerate(hard_cases, 1):
+            sp_line = f" | L_mid_speech: {hc['z_speech']}" if hc.get("z_speech") else ""
+            case_lines.append(
+                f"Case {idx}: Q={hc.get('question','')} | GT={hc.get('gt','')} | Pred={hc.get('pred','')} "
+                f"(correct={hc.get('correct')}, s_proc={hc.get('s_proc')})\n"
+                f"  Student <think>: {str(hc.get('think',''))[:350]}\n"
+                f"  L_mid_all: {hc.get('z_all','')} | L_mid_focus: {hc.get('z_focus','')}{sp_line}"
+            )
+        return (
+            "You are an expert Rubric Designer improving an audio-reasoning RL student.\n"
+            "Analyze these recent hard training cases (failures or suspected lucky prior guesses) where we give you "
+            "the Ground Truth AND the student's internal Layer-L_mid perceptual readouts.\n"
+            "Diagnose whether each case reflects: perception_blindness, acoustic_hallucination, attention_drift, "
+            "or lucky_prior_guess.\n"
+            f"Then propose AT MOST {max_add} concise, non-redundant new rubric criteria to add to the pool, and AT MOST "
+            f"{max_prune} non-seed rubric IDs (never prune R1 or R2) to retire.\n\n"
+            f"[Current Rubric Pool]:\n{cur_block}\n\n"
+            f"[Recent Hard Cases ({len(hard_cases)})]:\n" + "\n\n".join(case_lines) + "\n\n"
+            "Return strict JSON (no fences):\n"
+            "{\"diagnoses\": [{\"case\": 1, \"mode\": \"...\", \"reason\": \"...\"}], "
+            "\"add_rubrics\": [{\"title\": \"...\", \"category\": \"...\", \"criterion\": \"...\", \"weight\": 0.25}], "
+            "\"prune_ids\": [\"R3\"]}"
+        )
+
+    def synthesize_rubric_update(
+        self,
+        hard_cases: Sequence[Dict[str, Any]],
+        current_rubrics: Sequence[Dict[str, Any]],
+        max_add: int = 2,
+        max_prune: int = 2,
+    ) -> Optional[Dict[str, Any]]:
+        if not hard_cases:
+            return None
+        prompt = self.build_rubric_update_prompt(hard_cases, current_rubrics, max_add=max_add, max_prune=max_prune)
+        # Attach up to 2 representative audio files when available locally on disk
+        audios = [hc["audio_path"] for hc in hard_cases[:2] if hc.get("audio_path") and Path(hc["audio_path"]).is_file()]
+        return self._call_json(prompt, audio_paths=audios)

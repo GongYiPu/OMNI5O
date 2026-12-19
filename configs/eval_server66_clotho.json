@@ -1,0 +1,20 @@
+{
+  "name": "server66_clotho_verify",
+  "modality": "audio",
+  "pool": false,
+  "vllm_args": "--max-model-len 8192 --enforce-eager --allowed-local-media-path /",
+  "eval": [
+    {
+      "name": "MMAU-test-mini",
+      "input": "/mnt/sdc/gongyipu/latentrubric_v13/datasets/ood_audio/mmau_test_mini.jsonl",
+      "media_dir": "/mnt/sdc/gongyipu/latentrubric_v13/datasets/ood_audio/mmau_audio",
+      "answer_type": "mc"
+    },
+    {
+      "name": "ClothoAQA-MC",
+      "input": "/mnt/sdc/gongyipu/latentrubric_v13/datasets/clotho_mc_val.jsonl",
+      "media_dir": "/data/gongyipu/datasets/mlr_mixed/clotho_aqa/audio_files",
+      "answer_type": "mc"
+    }
+  ]
+}
