@@ -29,6 +29,24 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 DEFAULT_GEMINI_MODEL = "gemini-3.1-pro-preview"
+
+INTUITION_READOUT_GUIDE = (
+    "[How to Read Student Internal Perceptual Readouts]:\n"
+    "These are question-free self-captions decoded from the student's middle-layer (L_mid) audio hidden "
+    "states by a frozen reference model (on a muted carrier, without seeing the question or options):\n"
+    "- z_all (Full Audio): what the student actually perceived across the ENTIRE clip before reasoning. "
+    "Use it to spot missed sounds, acoustic hallucinations, or post-hoc prior fabrication.\n"
+    "- z_focus (Top-35% Attended Focus): what the student perceived ONLY in the top-35% time frames "
+    "highlighted by its question-to-audio cross-attention (the other 65% of frames are muted). "
+    "Use it to check whether attention stayed on the decisive event or drifted onto irrelevant noise. "
+    "(Because 65% of frames are muted, z_focus may omit continuous speech words or rhythm—do not penalize "
+    "a sound solely for being absent from z_focus.)\n"
+    "- z_speech (On-Demand Speech Probe, when shown): spoken-content/tone readout triggered when z_all "
+    "mentions speech or vocals.\n"
+    "These readouts are extra reference information for you, NOT grading criteria. They are very brief and may be "
+    "incomplete or wrong: a sound missing from a readout does not prove the student missed it, and when a readout "
+    "conflicts with the original audio, the original audio is right."
+)
 DEFAULT_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 _THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
 _ANSWER_RE = re.compile(r"<answer>\s*(.*?)\s*</answer>", re.DOTALL | re.IGNORECASE)
@@ -261,17 +279,18 @@ class GeminiJudgeClient:
             for i, c in enumerate(completions, 1)
         )
         return (
-            "You are an expert multimodal grounding and process-rubric judge. Listen to the attached original audio, "
-            "compare each candidate's <think> reasoning against the student's question-free L_mid audio-bottleneck "
-            "readouts, and grade EACH candidate C1..C"
-            f"{len(completions)} against the dynamic rubrics.\n"
+            "You are an expert multimodal grounding and process-rubric judge. Listen to the attached original audio and "
+            f"grade EACH candidate C1..C{len(completions)} against the dynamic rubrics. The student's question-free L_mid "
+            "audio-bottleneck readouts are provided only as extra reference information.\n"
             "IMPORTANT (Asymmetric Judging Rule):\n"
-            "- Penalize any candidate whose <think> relies on guessing/stereotypes, hallucinates sounds absent from "
-            "the original audio, OR explicitly contradicts z_all/z_focus (e.g., denying a sound clearly heard in "
-            "z_all or claiming a conflicting sound source), even if its final letter looks plausible.\n"
-            "- Do NOT penalize a candidate solely because its <think> identifies finer-grained acoustic details that "
-            "ARE supported by the original audio even if the brief z_all/z_focus readout omitted them (valid "
-            "deeper-layer refinement).\n\n"
+            "- The original audio decides what is true. Use z_all/z_focus only to understand what the student perceived "
+            "before reasoning and where a candidate's reasoning went wrong.\n"
+            "- Penalize any candidate whose <think> relies on guessing/stereotypes or hallucinates sounds absent from "
+            "the original audio, even if its final letter looks plausible.\n"
+            "- Do NOT penalize a candidate solely because its <think> differs from z_all/z_focus. If the original audio "
+            "supports the <think>, disagreeing with a readout or adding finer-grained acoustic details that it omitted "
+            "is valid (deeper-layer refinement).\n\n"
+            f"{INTUITION_READOUT_GUIDE}\n\n"
             f"[Question]: {question}\n\n"
             f"{ch2_block}\n\n"
             f"[Active Dynamic Rubrics]:\n{rubric_lines}\n\n"
@@ -343,12 +362,12 @@ class GeminiJudgeClient:
         )
         case_lines = []
         for idx, hc in enumerate(hard_cases, 1):
-            sp_line = f" | L_mid_speech: {hc['z_speech']}" if hc.get("z_speech") else ""
+            sp_line = f" | z_speech: {hc['z_speech']}" if hc.get("z_speech") else ""
             case_lines.append(
                 f"Case {idx}: Q={hc.get('question','')} | GT={hc.get('gt','')} | Pred={hc.get('pred','')} "
                 f"(correct={hc.get('correct')}, s_proc={hc.get('s_proc')})\n"
                 f"  Student <think>: {str(hc.get('think',''))[:350]}\n"
-                f"  L_mid_all: {hc.get('z_all','')} | L_mid_focus: {hc.get('z_focus','')}{sp_line}"
+                f"  z_all: {hc.get('z_all','')} | z_focus: {hc.get('z_focus','')}{sp_line}"
             )
         return (
             "You are an expert Rubric Designer improving an audio-reasoning RL student.\n"
@@ -357,7 +376,11 @@ class GeminiJudgeClient:
             "Diagnose whether each case reflects: perception_blindness, acoustic_hallucination, attention_drift, "
             "or lucky_prior_guess.\n"
             f"Then propose AT MOST {max_add} concise, non-redundant new rubric criteria to add to the pool, and AT MOST "
-            f"{max_prune} non-seed rubric IDs (never prune R1 or R2) to retire.\n\n"
+            f"{max_prune} non-seed rubric IDs (never prune R1 or R2) to retire.\n"
+            "Use the L_mid readouts ONLY to diagnose why a case failed. Phrase every new criterion in terms of the "
+            "candidate's <think> and the original audio; do NOT mention z_all, z_focus, z_speech, or any L_mid readout "
+            "in it.\n\n"
+            f"{INTUITION_READOUT_GUIDE}\n\n"
             f"[Current Rubric Pool]:\n{cur_block}\n\n"
             f"[Recent Hard Cases ({len(hard_cases)})]:\n" + "\n\n".join(case_lines) + "\n\n"
             "Return strict JSON (no fences):\n"

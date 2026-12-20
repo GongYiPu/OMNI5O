@@ -24,8 +24,7 @@ SEED_RUBRICS: List[Dict[str, Any]] = [
         "category": "perception",
         "criterion": (
             "The candidate's <think> cites concrete foreground/background sounds, temporal order, or acoustic "
-            "cues supported by the original audio without contradicting the student's Layer-L_mid readout "
-            "(z_all); finer audio-supported details omitted by z_all are valid deeper-layer refinements and "
+            "cues that are actually present in the original audio; finer details that the audio supports "
             "must NOT be penalized."
         ),
         "weight": 0.35,
@@ -37,20 +36,20 @@ SEED_RUBRICS: List[Dict[str, Any]] = [
         "category": "anti_prior",
         "criterion": (
             "The candidate's <think> checks acoustic evidence against competing options or interpretations "
-            "(including audio-supported refinements beyond coarse z_all) rather than guessing from "
-            "question/option stereotypes, inventing absent sounds, or contradicting the student's L_mid readout."
+            "rather than guessing from question/option stereotypes or inventing sounds absent from the "
+            "original audio."
         ),
         "weight": 0.25,
         "origin": "seed",
     },
     {
         "id": "R3",
-        "title": "Reasoning Focus & Attention Alignment",
+        "title": "Reasoning Focus on Decisive Evidence",
         "category": "focus",
         "criterion": (
-            "The candidate's <think> stays focused on the decisive event, speech content, or musical "
-            "attribute highlighted by z_focus (when consistent with the original audio) without drifting "
-            "onto irrelevant background noise, repetition, or unsupported acoustic hallucinations."
+            "The candidate's <think> stays focused on the event, speech content, or musical attribute in the "
+            "original audio that decides the question, without drifting onto irrelevant background noise, "
+            "repetition, or unsupported acoustic hallucinations."
         ),
         "weight": 0.20,
         "origin": "seed",

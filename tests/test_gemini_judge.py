@@ -62,11 +62,30 @@ class TestGeminiJudge(unittest.TestCase):
         self.assertNotIn("Pre-Answer Option Entropy", proc_p)
         self.assertIn("Asymmetric Judging Rule", proc_p)
         self.assertIn("deeper-layer refinement", proc_p)
-        self.assertNotIn("z_speech", proc_p)
+        self.assertIn("How to Read Student Internal Perceptual Readouts", proc_p)
+        self.assertIn("top-35% time frames", proc_p)
+        self.assertNotIn("L_mid On-Demand Speech Probe (z_speech):", proc_p)
+        # Readouts are reference information: the audio decides, and disagreeing with z is not a fault by itself
+        self.assertIn("NOT grading criteria", proc_p)
+        self.assertNotIn("contradicts z_all", proc_p)
+        rubric_block = proc_p.split("[Active Dynamic Rubrics]:")[1].split("[Candidate Rollouts]:")[0]
+        self.assertNotRegex(rubric_block, r"z_all|z_focus|z_speech|L_mid")
 
         intuition["z_speech"] = "Speaker says open the door"
         proc_p2 = client.build_process_prompt("What words?", ["<think>door</think><answer>B</answer>"], intuition, SEED_RUBRICS)
         self.assertIn("Speaker says open the door", proc_p2)
+
+    def test_rubric_update_uses_readouts_for_diagnosis_only(self):
+        client = GeminiJudgeClient(api_keys=["k1"])
+        case = {
+            "question": "Which animal?", "gt": "A", "pred": "B", "correct": False, "s_proc": 0.2,
+            "think": "a dog barks", "z_all": "A fox calling at night", "z_focus": "A short animal call",
+        }
+        prompt = client.build_rubric_update_prompt([case], SEED_RUBRICS)
+        # Case lines use the same names as the readout guide
+        self.assertIn("z_all: A fox calling at night", prompt)
+        self.assertIn("z_focus: A short animal call", prompt)
+        self.assertIn("do NOT mention z_all, z_focus, z_speech", prompt)
 
     def test_score_process_batch_and_fallback(self):
         client = GeminiJudgeClient(api_keys=["k1"], max_retries=1)

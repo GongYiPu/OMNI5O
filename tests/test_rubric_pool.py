@@ -19,10 +19,13 @@ class TestRubricPool(unittest.TestCase):
             self.assertEqual(len(pool.active_rubrics()), len(SEED_RUBRICS))
             self.assertAlmostEqual(sum(r["weight"] for r in pool.active_rubrics()), 1.0, places=5)
             by_id = {r["id"]: r for r in pool.active_rubrics()}
-            # No Ceiling Trap: finer audio-supported details omitted by z_all are permitted
+            # No Ceiling Trap: finer audio-supported details are permitted
             self.assertIn("must NOT be penalized", by_id["R1"]["criterion"])
-            # R3 grades candidate <think> alignment (within-group variance), not the constant z_focus itself
+            # R3 grades the candidate's <think> (varies within a group)
             self.assertIn("candidate's <think>", by_id["R3"]["criterion"].lower())
+            # Readouts are reference information for the judge, never part of a rubric
+            for r in SEED_RUBRICS:
+                self.assertNotRegex(r["title"] + r["criterion"], r"(?i)z_all|z_focus|z_speech|l_mid|readout")
             # R4 covers AudioRubrics reasoning clarity & answer consistency
             self.assertIn("R4", by_id)
 
@@ -45,7 +48,7 @@ class TestRubricPool(unittest.TestCase):
             fake_judge.synthesize_rubric_update.return_value = {
                 "diagnoses": [{"case": 1, "mode": "acoustic_hallucination"}],
                 "add_rubrics": [
-                    {"title": "Word Count Accuracy", "category": "speech", "criterion": "Verify exact spoken word counts against L_mid_speech.", "weight": 0.3},
+                    {"title": "Word Count Accuracy", "category": "speech", "criterion": "Verify exact spoken word counts against the original audio.", "weight": 0.3},
                     {"title": "Transient vs Background", "category": "events", "criterion": "Distinguish brief foreground sounds from steady noise.", "weight": 0.3},
                 ],
                 "prune_ids": ["R1", "R3"],  # R1 is protected, R3 can be pruned

@@ -184,8 +184,9 @@ def omni5o_decoupled_reward(
     """Method 3A + 3B OMNI5O reward backed by Gemini-3.1-Pro and L_mid intuition.
 
     Groups completions by prompt key (`problem_id` + prompt index) and evaluates:
-      - Head 2 (Process/Grounding): Gemini-3.1-Pro compares <think> against
-        L_mid `(z_all, z_focus, [z_speech])` and active DynamicRubricPool R_t.
+      - Head 2 (Process/Grounding): Gemini-3.1-Pro grades <think> on the raw audio
+        and active DynamicRubricPool R_t; L_mid `(z_all, z_focus, [z_speech])` is
+        extra reference information, not a grading criterion.
       - Head 1 (Factuality): Exact GT `accuracy_reward` already runs separately,
         or optionally Gemini clean-raw-audio `score_factuality_batch` when
         `use_judge_factuality=True`.

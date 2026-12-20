@@ -19,7 +19,7 @@
 
 2. **方法 3A：打分期职责解耦（[gemini_judge.py](file:///Users/gongyipu/Desktop/OMNI5O/src/omni5o/gemini_judge.py) & [reward.py](file:///Users/gongyipu/Desktop/OMNI5O/src/omni5o/reward.py)）**
    - **Factuality 通道**：仅看干净原音频（+ 精确答案 `accuracy_reward`），完全隔离有损文字重建对事实判断的干扰；
-   - **Process / Grounding 通道**：`Gemini-3.1-Pro` 对比原音频、Student `<think>`、`L_mid` 重建自述 `(z_all, z_focus, [z_speech])` 与当前动态 Rubric 池 $\mathcal{R}_t$，专门抓先验蒙对与感知背离。
+   - **Process / Grounding 通道**：`Gemini-3.1-Pro` 以原音频为准，按当前动态 Rubric 池 $\mathcal{R}_t$ 给 Student `<think>` 打分，专门抓先验蒙对与编造声音；`L_mid` 重建自述 `(z_all, z_focus, [z_speech])` 只是额外参考信息，不作评分标准，也不写进 Rubric 条文。
 
 3. **方法 3B：强 VLM 离线动态 Rubric 池更新（[rubric_pool.py](file:///Users/gongyipu/Desktop/OMNI5O/src/omni5o/rubric_pool.py)）**
    - 训练中自动缓存疑难样本（答错题 & 高分答对但低 grounding 的疑似先验蒙对题）到 `hard_cases.jsonl`；
