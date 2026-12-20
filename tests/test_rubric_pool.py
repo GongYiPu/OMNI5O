@@ -2,70 +2,144 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from omni5o.rubric_pool import SEED_RUBRICS, DynamicRubricPool
+from omni5o.rubric_pool import (
+    SEED_RUBRICS,
+    QuestionRubricStore,
+    accept_new_rubrics,
+    process_scores,
+    select_discriminative,
+)
 
 
-class TestRubricPool(unittest.TestCase):
-    def test_seed_and_hard_case_filtering(self):
-        with tempfile.TemporaryDirectory() as td:
-            pool_p = Path(td) / "rubric_pool.json"
-            pool = DynamicRubricPool(str(pool_p), capacity=5)
-            self.assertEqual(pool.version, 0)
-            self.assertEqual(len(pool.active_rubrics()), 4)
-            self.assertEqual(len(pool.active_rubrics()), len(SEED_RUBRICS))
-            self.assertAlmostEqual(sum(r["weight"] for r in pool.active_rubrics()), 1.0, places=5)
-            by_id = {r["id"]: r for r in pool.active_rubrics()}
-            # No Ceiling Trap: finer audio-supported details are permitted
-            self.assertIn("must NOT be penalized", by_id["R1"]["criterion"])
-            # R3 grades the candidate's <think> (varies within a group)
-            self.assertIn("candidate's <think>", by_id["R3"]["criterion"].lower())
-            # Readouts are reference information for the judge, never part of a rubric
-            for r in SEED_RUBRICS:
-                self.assertNotRegex(r["title"] + r["criterion"], r"(?i)z_all|z_focus|z_speech|l_mid|readout")
-            # R4 covers AudioRubrics reasoning clarity & answer consistency
-            self.assertIn("R4", by_id)
+class FakeJudge:
+    """Scripted judge: `proposal` is what it proposes, `marks` maps a rubric title to its Yes/No list."""
 
-            # Grounded correct rollout -> should NOT be recorded
-            self.assertFalse(pool.record_hard_case({"correct": True, "s_proc": 0.9, "question": "q1"}))
-            # Suspected lucky prior guess -> MUST be recorded
-            self.assertTrue(pool.record_hard_case({"correct": True, "s_proc": 0.35, "question": "q2"}))
-            # Wrong rollout -> MUST be recorded
-            self.assertTrue(pool.record_hard_case({"correct": False, "s_proc": 0.8, "question": "q3"}))
-            self.assertEqual(pool.total_hard_cases(), 2)
+    def __init__(self, proposal, marks, overall=None, n=4):
+        self.proposal, self.marks, self.n = proposal, marks, n
+        self.overall = overall or [None] * n
+        self.seen_rubrics = None
 
-    def test_offline_update_capacity_and_reload(self):
-        with tempfile.TemporaryDirectory() as td:
-            pool_p = Path(td) / "rubric_pool.json"
-            pool = DynamicRubricPool(str(pool_p), capacity=4)
-            for i in range(5):
-                pool.record_hard_case({"correct": False, "s_proc": 0.2, "question": f"q{i}"})
+    def propose_rubrics(self, audio_path, question, gt, completions, correct, intuition, current, max_new):
+        self.seen_rubrics = current
+        return self.proposal
 
-            fake_judge = MagicMock()
-            fake_judge.synthesize_rubric_update.return_value = {
-                "diagnoses": [{"case": 1, "mode": "acoustic_hallucination"}],
-                "add_rubrics": [
-                    {"title": "Word Count Accuracy", "category": "speech", "criterion": "Verify exact spoken word counts against the original audio.", "weight": 0.3},
-                    {"title": "Transient vs Background", "category": "events", "criterion": "Distinguish brief foreground sounds from steady noise.", "weight": 0.3},
-                ],
-                "prune_ids": ["R1", "R3"],  # R1 is protected, R3 can be pruned
-            }
-            ev = pool.maybe_update_with_judge(step=50, judge_client=fake_judge, min_cases=4)
-            self.assertIsNotNone(ev)
-            self.assertEqual(ev["version"], 1)
-            active_ids = {r["id"] for r in pool.active_rubrics()}
-            self.assertIn("R1", active_ids)
-            self.assertIn("R2", active_ids)
-            self.assertNotIn("R3", active_ids)
-            self.assertLessEqual(len(active_ids), 4)
+    def grade_process_batch(self, audio_path, question, completions, intuition, rubrics):
+        if self.marks is None:
+            return None
+        passes = {r["id"]: self.marks.get(r["title"], [True] * self.n) for r in rubrics}
+        return passes, self.overall, [""] * self.n
 
-            # Second instance simulating another distributed rank reloads cleanly
-            rank1_pool = DynamicRubricPool(str(pool_p), capacity=4)
-            self.assertEqual(rank1_pool.version, 1)
-            self.assertEqual([r["id"] for r in rank1_pool.active_rubrics()], [r["id"] for r in pool.active_rubrics()])
+
+def visit(store, judge, problem_id="q1", question="Which animal?", step=1):
+    return store.evolve_and_score(
+        judge, problem_id, question, "", "A", ["c"] * judge.n, [True, True, False, False], {}, step=step
+    )
+
+
+def rubric(title, criterion=None, weight=0.25):
+    return {"title": title, "category": "events", "criterion": criterion or f"Checks {title}.", "weight": weight}
+
+
+class TestQuestionRubrics(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.path = str(Path(td.name) / "run" / "question_rubrics.jsonl")
+
+    def test_new_question_starts_from_seeds(self):
+        rubrics, visits, next_id = QuestionRubricStore(self.path).rubrics_for("q1", "Which animal?")
+        self.assertEqual([r["id"] for r in rubrics], ["R1", "R2", "R3", "R4"])
+        self.assertAlmostEqual(sum(r["weight"] for r in rubrics), 1.0)
+        self.assertEqual((visits, next_id), (0, 5))
+        # No Ceiling Trap: finer audio-supported details are permitted
+        self.assertIn("must NOT be penalized", rubrics[0]["criterion"])
+        # Readouts are reference information for the judge, never part of a rubric
+        for r in SEED_RUBRICS:
+            self.assertNotRegex(r["title"] + r["criterion"], r"(?i)z_all|z_focus|z_speech|l_mid|readout")
+
+    def test_each_question_evolves_its_own_set_and_keeps_it(self):
+        store = QuestionRubricStore(self.path)
+        # "Pitch" separates the four answers, "Echo" does not; every seed is passed by all of them
+        judge = FakeJudge({"add_rubrics": [rubric("Echo"), rubric("Pitch")]}, {"Pitch": [True, False, False, False]})
+        out = visit(store, judge)
+        self.assertEqual(out["scores"], [1.0, 0.0, 0.0, 0.0])  # only the separating rubric counts
+        self.assertEqual(store.pop_stats(), [1, 2, 1, 0, 0])
+        self.assertEqual(store.pop_stats(), [0, 0, 0, 0, 0])
+
+        # Another rank (a second store on the same file) finds this question's set, anchors included
+        rank1 = QuestionRubricStore(self.path)
+        rubrics, visits, next_id = rank1.rubrics_for("q1", "Which animal?")
+        self.assertEqual([r["title"] for r in rubrics][2:], ["Pitch"])
+        self.assertEqual([r["id"] for r in rubrics], ["R1", "R2", "R6"])
+        self.assertAlmostEqual(sum(r["weight"] for r in rubrics), 1.0)
+        self.assertEqual((visits, next_id), (1, 7))
+        # A different question is untouched, even when it shares the problem_id
+        self.assertEqual(len(rank1.rubrics_for("q2", "Which animal?")[0]), 4)
+        self.assertEqual(len(rank1.rubrics_for("q1", "Which instrument?")[0]), 4)
+
+        # Second visit on the other rank starts from the kept set, and the first rank then sees the result
+        judge2 = FakeJudge({"add_rubrics": [rubric("Rhythm")]}, {"Rhythm": [True, True, False, False]})
+        self.assertEqual(visit(rank1, judge2, step=9)["visit"], 2)
+        self.assertEqual([r["id"] for r in judge2.seen_rubrics], ["R1", "R2", "R6"])
+        self.assertEqual([r["id"] for r in store.rubrics_for("q1", "Which animal?")[0]], ["R1", "R2", "R7"])
+
+    def test_rubrics_that_separate_nothing_leave_the_set_unchanged(self):
+        store = QuestionRubricStore(self.path)
+        out = visit(store, FakeJudge({"add_rubrics": [rubric("Echo")]}, {}, overall=[0.9, 0.5, 0.5, 0.1]))
+        self.assertEqual([r["id"] for r in store.rubrics_for("q1", "Which animal?")[0]], ["R1", "R2", "R3", "R4"])
+        # All rubrics pass for everyone, so the order comes from the judge's own score
+        for got, want in zip(out["scores"], [0.95, 0.75, 0.75, 0.55]):
+            self.assertAlmostEqual(got, want)
+
+    def test_judge_failures_are_neutral_and_counted(self):
+        store = QuestionRubricStore(self.path)
+        out = visit(store, FakeJudge(None, {"Reasoning Focus on Decisive Evidence": [True, False, True, False]}))
+        self.assertEqual(out["scores"], [1.0, 0.0, 1.0, 0.0])  # no proposal: grade on the current set
+        self.assertEqual(store.pop_stats(), [1, 0, 1, 1, 0])
+        before = store.rubrics_for("q1", "Which animal?")
+        out = visit(store, FakeJudge({"add_rubrics": [rubric("Pitch")]}, None))
+        self.assertEqual((out["scores"], out["judge_ok"]), ([0.5] * 4, False))
+        self.assertEqual(store.rubrics_for("q1", "Which animal?"), before)
+        self.assertEqual(store.pop_stats(), [1, 0, 0, 0, 1])
+
+    def test_unfinished_line_is_read_once_complete(self):
+        store = QuestionRubricStore(self.path)
+        visit(store, FakeJudge({"add_rubrics": [rubric("Pitch")]}, {"Pitch": [True, False, False, False]}))
+        line = Path(self.path).read_bytes().replace(b'"problem_id": "q1"', b'"problem_id": "q9"')
+        reader = QuestionRubricStore(self.path)
+        with open(self.path, "ab") as f:
+            f.write(line[:40])
+        self.assertEqual(reader.rubrics_for("q9", "Which animal?")[1], 0)
+        with open(self.path, "ab") as f:
+            f.write(line[40:])
+        self.assertEqual(reader.rubrics_for("q9", "Which animal?")[1], 1)
+
+    def test_accept_new_rubrics_filters_and_bounds(self):
+        proposals = [
+            "not a dict",
+            {"title": "No criterion"},
+            rubric("Reasoning Focus on Decisive Evidence"),  # title already used by a seed
+            rubric("Focus", "Agrees with z_focus."),  # a readout is not a rubric
+            rubric("Pitch", weight=25),
+            rubric("Pitch", "Same title again."),
+            rubric("Rhythm", weight="high"),
+            rubric("Order", weight=-1),
+            rubric("One too many"),
+        ]
+        got = accept_new_rubrics(proposals, SEED_RUBRICS, next_id=5, max_new=3, step=7)
+        self.assertEqual([(r["id"], r["title"], r["weight"]) for r in got],
+                         [("R5", "Pitch", 0.5), ("R6", "Rhythm", 0.25), ("R7", "Order", 0.25)])
+        self.assertEqual(accept_new_rubrics(None, SEED_RUBRICS, 5, 3), [])
+
+    def test_selection_prefers_even_splits(self):
+        rubrics = [{"id": f"R{i}", "weight": w} for i, w in ((1, 0.4), (2, 0.1), (3, 0.3), (4, 0.2))]
+        passes = {"R1": [True] * 4, "R2": [True, True, False, False], "R3": [True, False, False, False]}
+        self.assertEqual([r["id"] for r in select_discriminative(rubrics, passes, 5)], ["R2", "R3"])
+        self.assertEqual([r["id"] for r in select_discriminative(rubrics, passes, 1)], ["R2"])
+        self.assertEqual(process_scores([], {}, [0.2, None]), [0.2, 0.5])
 
 
 if __name__ == "__main__":

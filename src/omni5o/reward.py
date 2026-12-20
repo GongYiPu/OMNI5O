@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional
 
 from omni5o.gemini_judge import GeminiJudgeClient, _extract_think, combine_decoupled_scores
 from omni5o.load_datasets import video_r1_reward
-from omni5o.rubric_pool import DynamicRubricPool
+from omni5o.rubric_pool import QuestionRubricStore
 
 QUESTION_TYPE = {
     "VideoR1": ["multiple choice", "numerical", "OCR", "free-form", "regression"],
@@ -173,7 +173,7 @@ def omni5o_decoupled_reward(
     kwargs_list: List[Dict[str, Any]],
     ref_generate=None,
     judge_client: Optional[GeminiJudgeClient] = None,
-    rubric_pool: Optional[DynamicRubricPool] = None,
+    rubric_store: Optional[QuestionRubricStore] = None,
     reward_weight: float = 0.3,
     decoupled_lambda: float = 0.3,
     use_judge_factuality: bool = False,
@@ -184,23 +184,22 @@ def omni5o_decoupled_reward(
     """Method 3A + 3B OMNI5O reward backed by Gemini-3.1-Pro and L_mid intuition.
 
     Groups completions by prompt key (`problem_id` + prompt index) and evaluates:
-      - Head 2 (Process/Grounding): Gemini-3.1-Pro grades <think> on the raw audio
-        and active DynamicRubricPool R_t; L_mid `(z_all, z_focus, [z_speech])` is
-        extra reference information, not a grading criterion.
+      - Head 2 (Process/Grounding): Gemini-3.1-Pro first proposes new rubrics for
+        this question from its current rollouts, then grades <think> on the raw
+        audio and the question's old + new rubrics (see QuestionRubricStore).
+        L_mid `(z_all, z_focus, [z_speech])` is extra reference information in
+        both calls, not a grading criterion.
       - Head 1 (Factuality): Exact GT `accuracy_reward` already runs separately,
         or optionally Gemini clean-raw-audio `score_factuality_batch` when
         `use_judge_factuality=True`.
-    Also buffers hard cases (`not correct` or `correct and s_proc < 0.6`) for
-    offline Method 3B DynamicRubricPool updates.
     """
     n_total = len(completions)
     if n_total == 0 or not kwargs_list:
         return []
     if judge_client is None:
         judge_client = GeminiJudgeClient()
-    active_rubrics = rubric_pool.active_rubrics() if rubric_pool is not None else DynamicRubricPool(
-        str(pth(output_dir or ".") / "rubric_pool.json")
-    ).active_rubrics()
+    if rubric_store is None:
+        rubric_store = QuestionRubricStore(str(pth(output_dir or ".") / "question_rubrics.jsonl"))
 
     # Group rollouts by prompt sample
     groups: Dict[Any, List[int]] = {}
@@ -219,14 +218,8 @@ def omni5o_decoupled_reward(
         gt_ans = extract_answer(sol)
         intuition = kw0.get("omni5o_intuition") or {}
         comp_texts = [str(completions[j][0]["content"]) for j in indices]
+        preds = [extract_answer(text) for text in comp_texts]
 
-        s_proc_list, notes = judge_client.score_process_batch(
-            audio_path=audio_path,
-            question=question,
-            completions=comp_texts,
-            intuition=intuition,
-            rubrics=active_rubrics,
-        )
         if use_judge_factuality and audio_path:
             s_fact_list = judge_client.score_factuality_batch(
                 audio_path=audio_path,
@@ -235,6 +228,25 @@ def omni5o_decoupled_reward(
             )
         else:
             s_fact_list = None
+        if gt_ans:
+            correct = [pred.upper() == gt_ans.upper() for pred in preds]
+        elif s_fact_list is not None:
+            correct = [s >= 0.5 for s in s_fact_list]
+        else:
+            correct = None
+
+        judged = rubric_store.evolve_and_score(
+            judge_client,
+            problem_id=str(kw0.get("problem_id", "")),
+            question=question,
+            audio_path=audio_path,
+            gt=gt_ans,
+            completions=comp_texts,
+            correct=correct,
+            intuition=intuition,
+            step=int(kw0.get("omni5o_step", 0)),
+        )
+        s_proc_list, notes = judged["scores"], judged["notes"]
 
         for local_i, global_i in enumerate(indices):
             s_proc = float(s_proc_list[local_i])
@@ -245,39 +257,19 @@ def omni5o_decoupled_reward(
                 val = s_proc
             rewards[global_i] = float(reward_weight) * val
 
-            pred_ans = extract_answer(comp_texts[local_i])
-            is_correct = (pred_ans.upper() == gt_ans.upper()) if gt_ans else (
-                s_fact_list[local_i] >= 0.5 if s_fact_list is not None else True
-            )
-            if rubric_pool is not None and DynamicRubricPool.is_hard_case(is_correct, s_proc):
-                rubric_pool.record_hard_case(
-                    {
-                        "step": int(kw0.get("omni5o_step", 0)),
-                        "problem_id": str(kw0.get("problem_id", "")),
-                        "audio_path": audio_path,
-                        "question": question,
-                        "gt": gt_ans,
-                        "pred": pred_ans,
-                        "correct": bool(is_correct),
-                        "s_proc": round(s_proc, 4),
-                        "think": _extract_think(comp_texts[local_i], 500),
-                        "z_all": intuition.get("z_all", ""),
-                        "z_focus": intuition.get("z_focus", ""),
-                        "z_speech": intuition.get("z_speech", ""),
-                        "note": notes[local_i],
-                    }
-                )
             log_records.append(
                 {
                     "step": int(kw0.get("omni5o_step", 0)),
                     "problem_id": str(kw0.get("problem_id", "")),
-                    "pool_version": rubric_pool.version if rubric_pool is not None else 0,
-                    "pred": pred_ans,
+                    "rubric_visit": judged["visit"],
+                    "judge_ok": judged["judge_ok"],
+                    "pred": preds[local_i],
                     "gt": gt_ans,
-                    "correct": bool(is_correct),
+                    "correct": True if correct is None else bool(correct[local_i]),
                     "s_proc": round(s_proc, 4),
                     "s_fact": round(s_fact_list[local_i], 4) if s_fact_list is not None else None,
                     "reward": round(rewards[global_i], 4),
+                    "think": _extract_think(comp_texts[local_i], 500),
                     "z_all": intuition.get("z_all", ""),
                     "z_focus": intuition.get("z_focus", ""),
                     "z_speech": intuition.get("z_speech", ""),

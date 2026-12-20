@@ -25,7 +25,7 @@ from omni5o.reward import (
     omni5o_decoupled_reward,
     overthinking_penalty_reward,
 )
-from omni5o.rubric_pool import DynamicRubricPool
+from omni5o.rubric_pool import QuestionRubricStore
 from omni5o.trainer.grpo_trainer import OMNI5OGRPOTrainer
 from omni5o.trainer.sampler import GroupSampler
 
@@ -58,17 +58,16 @@ class OMNI5OScriptArguments:
     speech_probe_enabled: bool = field(default=True)
     bottleneck_max_tokens: int = field(default=40)
 
-    # OMNI5O Decoupled Gemini-3.1-Pro Judge & Dynamic Rubric Pool
+    # OMNI5O Decoupled Gemini-3.1-Pro Judge & Per-Question Evolving Rubrics
     judge_model: str = field(default=DEFAULT_GEMINI_MODEL)
     judge_backend: str = field(default="gemini")
     judge_reasoning: str = field(default="low")
     judge_workers: int = field(default=8)
     decoupled_lambda: float = field(default=0.3)
     use_judge_factuality: bool = field(default=False)
-    rubric_pool_path: str = field(default="")
-    rubric_update_every: int = field(default=100)
-    rubric_pool_capacity: int = field(default=8)
-    rubric_update_batch: int = field(default=16)
+    question_rubrics_path: str = field(default="", metadata={"help": "empty = <output_dir>/question_rubrics.jsonl"})
+    rubric_top_k: int = field(default=5, metadata={"help": "Max rubrics per question that count in the reward"})
+    rubric_max_new: int = field(default=3, metadata={"help": "Max new rubrics proposed per question per visit"})
     adv_std_floor: float = field(default=0.05)
 
 
@@ -80,7 +79,7 @@ REWARD_FUNCS_REGISTRY = {
 }
 
 
-def build_reward_funcs(script_args: OMNI5OScriptArguments, output_dir: str, pool: Optional[DynamicRubricPool], judge: Optional[GeminiJudgeClient]):
+def build_reward_funcs(script_args: OMNI5OScriptArguments, output_dir: str, store: Optional[QuestionRubricStore], judge: Optional[GeminiJudgeClient]):
     funcs = []
     for name in script_args.reward_funcs:
         if name not in REWARD_FUNCS_REGISTRY:
@@ -97,7 +96,7 @@ def build_reward_funcs(script_args: OMNI5OScriptArguments, output_dir: str, pool
                 partial(
                     fn,
                     judge_client=judge,
-                    rubric_pool=pool,
+                    rubric_store=store,
                     reward_weight=script_args.omni5o_reward_weight,
                     decoupled_lambda=script_args.decoupled_lambda,
                     use_judge_factuality=script_args.use_judge_factuality,
@@ -110,14 +109,17 @@ def build_reward_funcs(script_args: OMNI5OScriptArguments, output_dir: str, pool
 
 def main(script_args: OMNI5OScriptArguments, training_args: GRPOConfig, model_args: ModelConfig):
     os.environ["MODEL_PATH"] = str(model_args.model_name_or_path)
-    pool_path = script_args.rubric_pool_path or str(Path(training_args.output_dir) / "rubric_pool.json")
-    rubric_pool = DynamicRubricPool(pool_path, capacity=script_args.rubric_pool_capacity)
+    rubric_store = QuestionRubricStore(
+        script_args.question_rubrics_path or str(Path(training_args.output_dir) / "question_rubrics.jsonl"),
+        top_k=script_args.rubric_top_k,
+        max_new=script_args.rubric_max_new,
+    )
     judge_client = GeminiJudgeClient(
         model=script_args.judge_model,
         backend=script_args.judge_backend,
         reasoning_effort=script_args.judge_reasoning,
     )
-    reward_funcs = build_reward_funcs(script_args, training_args.output_dir, rubric_pool, judge_client)
+    reward_funcs = build_reward_funcs(script_args, training_args.output_dir, rubric_store, judge_client)
 
     with open(script_args.datasets_json, "r") as f:
         datasets_map = json.load(f)
@@ -164,8 +166,7 @@ def main(script_args: OMNI5OScriptArguments, training_args: GRPOConfig, model_ar
         attn_implementation=model_args.attn_implementation,
         max_pixels=script_args.max_pixels,
         min_pixels=script_args.min_pixels,
-        rubric_pool=rubric_pool,
-        judge_client=judge_client,
+        rubric_store=rubric_store,
     )
     if training_args.resume_from_checkpoint is not None:
         trainer.train(resume_from_checkpoint=training_args.resume_from_checkpoint)

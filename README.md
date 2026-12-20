@@ -4,7 +4,9 @@
 
 - **Student**: `Qwen2.5-Omni-7B`（Thinker 28 层，自动缩放至中层 `L_mid = 9` 与 QK 层 `[7, 9, 19]`；同样兼容 36 层 3B 模型 `L_mid = 12, L_qk = [9, 12, 24]`）
 - **Judge & Rubric Generator**: `Gemini-3.1-Pro`（`gemini-3.1-pro-preview`，支持 Google GenAI 原生 REST API 与 OpenAI 兼容代理）
-- **训练步数**: `400` 步（每 `100` 步保存 checkpoint，每 `50` 步更新一次动态 Rubric 池）
+- **训练步数**: `400` 步（每 `100` 步保存 checkpoint）
+
+> **slow-version 分支**：Rubric 从“所有题共用一个池、每 100 步更新”改为“每道题一套、每次训练到该题就更新”。每道题要先后调用两次 Judge，因此比共用池的版本慢。
 
 ---
 
@@ -19,19 +21,21 @@
 
 2. **方法 3A：打分期职责解耦（[gemini_judge.py](file:///Users/gongyipu/Desktop/OMNI5O/src/omni5o/gemini_judge.py) & [reward.py](file:///Users/gongyipu/Desktop/OMNI5O/src/omni5o/reward.py)）**
    - **Factuality 通道**：仅看干净原音频（+ 精确答案 `accuracy_reward`），完全隔离有损文字重建对事实判断的干扰；
-   - **Process / Grounding 通道**：`Gemini-3.1-Pro` 以原音频为准，按当前动态 Rubric 池 $\mathcal{R}_t$ 给 Student `<think>` 打分，专门抓先验蒙对与编造声音；`L_mid` 重建自述 `(z_all, z_focus, [z_speech])` 只是额外参考信息，不作评分标准，也不写进 Rubric 条文。
+   - **Process / Grounding 通道**：`Gemini-3.1-Pro` 以原音频为准，按这道题自己的 Rubric 给 Student `<think>` 打分，专门抓先验蒙对与编造声音，打分时看不到真值；`L_mid` 重建自述 `(z_all, z_focus, [z_speech])` 只是额外参考信息，不作评分标准，也不写进 Rubric 条文。
 
-3. **方法 3B：强 VLM 离线动态 Rubric 池更新（[rubric_pool.py](file:///Users/gongyipu/Desktop/OMNI5O/src/omni5o/rubric_pool.py)）**
-   - 训练中自动缓存疑难样本（答错题 & 高分答对但低 grounding 的疑似先验蒙对题）到 `hard_cases.jsonl`；
-   - 每 50 步由 Rank 0 调用 `Gemini-3.1-Pro` 结合真值与 `L_mid` 自述做失败模式归因（`perception_blindness` / `acoustic_hallucination` / `attention_drift` / `lucky_prior_guess`），动态增删非种子 Rubric 维度并原子落盘同步全卡。
+3. **方法 3B：每道题一套的演化 Rubric（[rubric_pool.py](file:///Users/gongyipu/Desktop/OMNI5O/src/omni5o/rubric_pool.py)）**
+   - 每道题第一次出现时，从 4 条初始 Rubric（R1–R4）开始；
+   - 每次训练到这道题，`Gemini-3.1-Pro` 先结合原音频、真值、`L_mid` 自述和 Student 当前的 8 个回答做失败模式归因（`perception_blindness` / `acoustic_hallucination` / `attention_drift` / `lucky_prior_guess`），提出最多 3 条新 Rubric（`RUBRIC_MAX_NEW`），再用新旧 Rubric 给这 8 个回答打分；
+   - 只有能区分这些回答的 Rubric 才计入奖励，最多 5 条（`RUBRIC_TOP_K`）；它们会留到这道题下次出现时继续使用，R1、R2 始终保留；
+   - 每题每次写一行到 `question_rubrics.jsonl`，全卡共享，断点续训时自动读回；想从头重跑，请换一个 `RUN_NAME`，否则会沿用旧文件里的 Rubric。训练日志里的 `omni5o/score_failed` 接近 1，说明 Judge 已经不再返回有效打分。
 
 ---
 
 ## 目录结构
 
 - [src/omni5o/bottleneck.py](file:///Users/gongyipu/Desktop/OMNI5O/src/omni5o/bottleneck.py)：层号自适应缩放、QK 聚焦掩码、prefill-only `L_mid` 注入解码与按需语音门控
-- [src/omni5o/gemini_judge.py](file:///Users/gongyipu/Desktop/OMNI5O/src/omni5o/gemini_judge.py)：`Gemini-3.1-Pro` 双后端客户端、3A 解耦打分与 3B Rubric 合成
-- [src/omni5o/rubric_pool.py](file:///Users/gongyipu/Desktop/OMNI5O/src/omni5o/rubric_pool.py)：原子持久化动态 Rubric 池与疑难样本缓冲
+- [src/omni5o/gemini_judge.py](file:///Users/gongyipu/Desktop/OMNI5O/src/omni5o/gemini_judge.py)：`Gemini-3.1-Pro` 双后端客户端、3A 解耦打分与 3B 单题 Rubric 提议
+- [src/omni5o/rubric_pool.py](file:///Users/gongyipu/Desktop/OMNI5O/src/omni5o/rubric_pool.py)：每道题一套的 Rubric 存取、筛选与打分流程
 - [src/omni5o/reward.py](file:///Users/gongyipu/Desktop/OMNI5O/src/omni5o/reward.py)：`accuracy` / `format` / `omni5o_judge` / `overthinking` 奖励函数
 - [src/omni5o/trainer/grpo_trainer.py](file:///Users/gongyipu/Desktop/OMNI5O/src/omni5o/trainer/grpo_trainer.py)：精简版 `OMNI5OGRPOTrainer`
 - [src/omni5o/grpo.py](file:///Users/gongyipu/Desktop/OMNI5O/src/omni5o/grpo.py)：GRPO 训练入口

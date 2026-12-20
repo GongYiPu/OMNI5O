@@ -40,8 +40,7 @@ except ImportError:  # pragma: no cover
 
 from omni5o.bottleneck import decode_intuition_from_bottleneck, extract_student_bottleneck_inputs
 from omni5o.debug_utils import wait_for_debugger_if_rank0
-from omni5o.gemini_judge import GeminiJudgeClient
-from omni5o.rubric_pool import DynamicRubricPool
+from omni5o.rubric_pool import QuestionRubricStore
 
 RewardFunc = Union[str, PreTrainedModel, Callable[[list, list], list[float]]]
 
@@ -82,7 +81,7 @@ def _audio_kwarg_name(processor) -> str:
 
 
 class OMNI5OGRPOTrainer(Trainer):
-    """GRPO Trainer with OMNI5O Mid-Layer Audio-Bottleneck Intuition & Dynamic Rubric Loop."""
+    """GRPO Trainer with OMNI5O Mid-Layer Audio-Bottleneck Intuition & Per-Question Evolving Rubrics."""
 
     def __init__(
         self,
@@ -100,15 +99,14 @@ class OMNI5OGRPOTrainer(Trainer):
         max_pixels: Optional[int] = 12845056,
         min_pixels: Optional[int] = 3136,
         attn_implementation: str = "sdpa",
-        rubric_pool: Optional[DynamicRubricPool] = None,
-        judge_client: Optional[GeminiJudgeClient] = None,
+        rubric_store: Optional[QuestionRubricStore] = None,
     ):
         self.custom_train_dataloader = train_dataloader
         args = self._init_default_args(model, args)
         model, model_id, model_init_kwargs = self._init_models(model, args, attn_implementation)
         processing_class, pad_token_id = self._init_processing_class(processing_class, model_id, max_pixels, min_pixels)
         self._init_reward_functions(reward_funcs, reward_processing_classes, model_init_kwargs)
-        self._init_training_config(args, script_args, pad_token_id, rubric_pool, judge_client)
+        self._init_training_config(args, script_args, pad_token_id, rubric_store)
         self._init_model_configurations(model, model_id)
         self._init_parent_trainer(model, args, train_dataset, eval_dataset, processing_class, callbacks, optimizers)
         self._finalize_initialization()
@@ -246,7 +244,7 @@ class OMNI5OGRPOTrainer(Trainer):
                 reward_processing_classes[i] = rpc
         self.reward_processing_classes = reward_processing_classes
 
-    def _init_training_config(self, args, script_args, pad_token_id, rubric_pool, judge_client):
+    def _init_training_config(self, args, script_args, pad_token_id, rubric_store):
         self.max_prompt_length = args.max_prompt_length
         self.max_completion_length = args.max_completion_length
         self.num_generations = args.num_generations
@@ -274,12 +272,8 @@ class OMNI5OGRPOTrainer(Trainer):
         self.omni5o_k_sink = int(arg("k_sink", 2))
         self.omni5o_speech_probe = bool(arg("speech_probe_enabled", True))
         self.omni5o_max_cap_tokens = int(arg("bottleneck_max_tokens", 40))
-        self.rubric_update_every = int(arg("rubric_update_every", 100))
-        self.rubric_update_batch = int(arg("rubric_update_batch", 16))
         self.adv_std_floor = float(arg("adv_std_floor", 0.05) or 0.0)
-        self._last_rubric_update_step = 0
-        self._omni5o_pool = rubric_pool
-        self._omni5o_judge = judge_client
+        self._rubric_store = rubric_store
 
     def _init_model_configurations(self, model, model_id):
         model.warnings_issued["estimate_tokens"] = True
@@ -512,26 +506,14 @@ class OMNI5OGRPOTrainer(Trainer):
             rewards_per_func[:, fi] = torch.tensor(out_r, dtype=torch.float32, device=device)
         rewards = rewards_per_func.sum(dim=1)
 
-        # Method 3B: Offline Gemini-3.1-Pro Dynamic Rubric Pool Update once per N optimizer steps
-        if (
-            self._omni5o_pool is not None
-            and self.rubric_update_every > 0
-            and step_idx % self.rubric_update_every == 0
-            and step_idx != self._last_rubric_update_step
-        ):
-            self._last_rubric_update_step = step_idx
-            if self.accelerator.is_main_process and self._omni5o_judge is not None:
-                ev = self._omni5o_pool.maybe_update_with_judge(step_idx, self._omni5o_judge, limit=self.rubric_update_batch)
-                if ev is not None:
-                    print(f"[OMNI5O] step={step_idx} rubric pool -> v{ev['version']} added={ev['added']} active={ev['active_ids']}", flush=True)
-            self.accelerator.wait_for_everyone()
-            self._omni5o_pool.refresh()
-
         if omni5o_intuition is not None:
             self._metrics["omni5o/speech_triggered"].append(float(omni5o_intuition["speech_triggered"]))
-        if self._omni5o_pool is not None:
-            self._metrics["omni5o/pool_version"].append(float(self._omni5o_pool.version))
-            self._metrics["omni5o/pool_size"].append(float(len(self._omni5o_pool.active_rubrics())))
+        if self._rubric_store is not None:
+            # Averages per question over all ranks. score_failed near 1 means the judge has stopped answering.
+            stats = torch.tensor([self._rubric_store.pop_stats()], dtype=torch.float32, device=device)
+            n_questions, *counts = self.accelerator.gather(stats).sum(dim=0).tolist()
+            for key, count in zip(self._rubric_store.STAT_KEYS[1:], counts):
+                self._metrics[f"omni5o/{key}"].append(count / max(n_questions, 1.0))
 
         mean_g = rewards.view(B, self.num_generations).mean(dim=1).repeat_interleave(self.num_generations, dim=0)
         std_g = rewards.view(B, self.num_generations).std(dim=1).repeat_interleave(self.num_generations, dim=0)

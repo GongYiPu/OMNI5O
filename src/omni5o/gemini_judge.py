@@ -1,4 +1,4 @@
-"""OMNI5O Gemini-3.1-Pro Judge & Offline Rubric Synthesizer (Methods 3A & 3B).
+"""OMNI5O Gemini-3.1-Pro Judge & Per-Question Rubric Designer (Methods 3A & 3B).
 
 Supports both:
   - JUDGE_BACKEND=gemini (default): Native Google GenAI REST API (`generateContent`
@@ -9,20 +9,21 @@ Supports both:
 Implements Method 3A strict scoring-time decoupling:
   - Factuality head (`score_factuality_batch`): sees ONLY clean raw audio + Q + Ans
     (zero Ch2 caption contamination, preserving ~0.93+ factual accuracy).
-  - Process/Grounding head (`score_process_batch`): sees raw audio + <think> +
-    Ch2 `(z_all, z_focus, [z_speech])` + active Dynamic Rubric Pool R_t.
+  - Process/Grounding head (`grade_process_batch`): sees raw audio + <think> +
+    Ch2 `(z_all, z_focus, [z_speech])` + the question's own rubrics, but no ground truth.
+Method 3B (`propose_rubrics`) also sees the ground truth, and only writes new rubrics.
 """
 from __future__ import annotations
 
 import base64
 import functools
+import http.client
 import itertools
 import json
 import os
 import re
 import threading
 import time
-import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -97,6 +98,48 @@ def _extract_think(text: str, limit: int = 1200) -> str:
 def _extract_answer(text: str) -> str:
     m = _ANSWER_RE.search(text or "")
     return m.group(1).strip() if m else ""
+
+
+def _readout_block(intuition: Dict[str, Any]) -> str:
+    speech_line = (
+        f"\n- L_mid On-Demand Speech Probe (z_speech): {intuition['z_speech']}"
+        if intuition.get("z_speech")
+        else ""
+    )
+    spans = intuition.get("kept_spans") or []
+    spans_str = ", ".join(f"[{s:.2f}s-{e:.2f}s]" for s, e in spans) if spans else "n/a"
+    return (
+        f"[Student Internal L{intuition.get('l_mid', '?')} Audio-Bottleneck Readouts (Question-Free)]:\n"
+        f"- Full Audio Perception (z_all): {intuition.get('z_all', '')}\n"
+        f"- Attended Top-35% Focus (z_focus, spans {spans_str}): {intuition.get('z_focus', '')}"
+        f"{speech_line}"
+    )
+
+
+def _candidate_block(completions: Sequence[str], correct: Optional[Sequence[bool]] = None) -> str:
+    blocks = []
+    for i, c in enumerate(completions, 1):
+        mark = "" if correct is None else (", correct" if correct[i - 1] else ", wrong")
+        blocks.append(f"--- C{i} [Answer: {_extract_answer(c) or '?'}{mark}] ---\n{_extract_think(c)}")
+    return "\n\n".join(blocks)
+
+
+def _rubric_marks(rubrics: Any) -> Dict[str, bool]:
+    """Read one candidate's Yes/No map; accepts keys such as "r1" or "R1 (Grounding)"."""
+    marks: Dict[str, bool] = {}
+    for key, value in rubrics.items() if isinstance(rubrics, dict) else ():
+        m = re.match(r"\s*(R\d+)\b", str(key), re.IGNORECASE)
+        if m:
+            marks[m.group(1).upper()] = str(value).strip().lower().startswith(("y", "true", "1"))
+    return marks
+
+
+def _unit_score(value: Any) -> Optional[float]:
+    try:
+        x = float(value)
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, min(1.0, x)) if x == x else None
 
 
 def combine_decoupled_scores(s_fact: float, s_proc: float, lam: float = 0.3) -> float:
@@ -206,8 +249,8 @@ class GeminiJudgeClient:
                 parsed = _parse_json_safe(txt)
                 if parsed is not None:
                     return parsed
-            except (urllib.error.URLError, urllib.error.HTTPError, KeyError, IndexError, TimeoutError, ValueError):
-                pass
+            except (OSError, http.client.HTTPException, KeyError, IndexError, TypeError, ValueError):
+                pass  # OSError covers HTTP errors, timeouts and dropped connections
             time.sleep(min(2.0 ** attempt, 8.0))
         return None
 
@@ -261,23 +304,6 @@ class GeminiJudgeClient:
             f"- {r['id']} ({r.get('title', '')}, w={float(r.get('weight', 0.0)):.2f}): {r['criterion']}"
             for r in rubrics
         )
-        speech_line = (
-            f"\n- L_mid On-Demand Speech Probe (z_speech): {intuition['z_speech']}"
-            if intuition.get("z_speech")
-            else ""
-        )
-        spans = intuition.get("kept_spans") or []
-        spans_str = ", ".join(f"[{s:.2f}s-{e:.2f}s]" for s, e in spans) if spans else "n/a"
-        ch2_block = (
-            f"[Student Internal L{intuition.get('l_mid', '?')} Audio-Bottleneck Readouts (Question-Free)]:\n"
-            f"- Full Audio Perception (z_all): {intuition.get('z_all', '')}\n"
-            f"- Attended Top-35% Focus (z_focus, spans {spans_str}): {intuition.get('z_focus', '')}"
-            f"{speech_line}"
-        )
-        cand_block = "\n\n".join(
-            f"--- C{i} [Answer: {_extract_answer(c) or '?'}] ---\n{_extract_think(c)}"
-            for i, c in enumerate(completions, 1)
-        )
         return (
             "You are an expert multimodal grounding and process-rubric judge. Listen to the attached original audio and "
             f"grade EACH candidate C1..C{len(completions)} against the dynamic rubrics. The student's question-free L_mid "
@@ -292,113 +318,100 @@ class GeminiJudgeClient:
             "is valid (deeper-layer refinement).\n\n"
             f"{INTUITION_READOUT_GUIDE}\n\n"
             f"[Question]: {question}\n\n"
-            f"{ch2_block}\n\n"
+            f"{_readout_block(intuition)}\n\n"
             f"[Active Dynamic Rubrics]:\n{rubric_lines}\n\n"
-            f"[Candidate Rollouts]:\n{cand_block}\n\n"
+            f"[Candidate Rollouts]:\n{_candidate_block(completions)}\n\n"
             "For each candidate, return binary Yes/No per rubric ID and a process grounding score in [0.0, 1.0].\n"
             "Return strict JSON (no fences):\n"
             "{\"verdicts\": [{\"id\": \"C1\", \"rubrics\": {\"R1\": \"Yes|No\", ...}, \"score\": float, \"note\": \"<short>\"}, ...]}"
         )
 
-    def score_process_batch(
+    def grade_process_batch(
         self,
         audio_path: str,
         question: str,
         completions: Sequence[str],
         intuition: Dict[str, Any],
         rubrics: Sequence[Dict[str, Any]],
-    ) -> Tuple[List[float], List[str]]:
+    ) -> Optional[Tuple[Dict[str, List[bool]], List[Optional[float]], List[str]]]:
+        """Grade every candidate on every rubric in one call.
+
+        Returns (passes, overall, notes): passes[rubric_id][i] is candidate i's Yes/No and overall[i]
+        is the judge's own grounding score (None if missing). Returns None if the reply is unusable.
+        """
         n = len(completions)
-        if n == 0:
-            return [], []
         prompt = self.build_process_prompt(question, completions, intuition, rubrics)
         audios = [audio_path] if (audio_path and Path(audio_path).is_file()) else []
-        res = self._call_json(prompt, audio_paths=audios)
-        verdicts = (res or {}).get("verdicts")
-        if not isinstance(verdicts, list) or len(verdicts) != n:
-            return [0.5] * n, [""] * n
-
-        weights = {r["id"]: float(r.get("weight", 0.0)) for r in rubrics}
-        scores: List[float] = []
-        notes: List[str] = []
-        for item in verdicts:
-            if not isinstance(item, dict):
-                scores.append(0.5)
-                notes.append("")
-                continue
-            rmap = item.get("rubrics")
-            if isinstance(rmap, dict) and rmap and weights:
-                w_sum = sum(weights.get(k, 0.0) for k in rmap if str(v_yes := rmap[k]).strip().lower().startswith("y"))
-                # Blend weighted rubric pass rate with continuous judge score if provided
-                cont = item.get("score")
-                if cont is not None:
-                    try:
-                        s = 0.5 * w_sum + 0.5 * max(0.0, min(1.0, float(cont)))
-                    except (TypeError, ValueError):
-                        s = w_sum
-                else:
-                    s = w_sum
-            else:
-                try:
-                    s = max(0.0, min(1.0, float(item.get("score", 0.5))))
-                except (TypeError, ValueError):
-                    s = 0.5
-            scores.append(max(0.0, min(1.0, float(s))))
-            notes.append(str(item.get("note", ""))[:160])
-        return scores, notes
-
-    # --- Method 3B: Offline GT-Guided Failure Diagnosis & Rubric Synthesis ---
-
-    def build_rubric_update_prompt(
-        self,
-        hard_cases: Sequence[Dict[str, Any]],
-        current_rubrics: Sequence[Dict[str, Any]],
-        max_add: int = 2,
-        max_prune: int = 2,
-    ) -> str:
-        cur_block = "\n".join(
-            f"- {r['id']} ({r.get('category','')}, w={float(r.get('weight',0)):.2f}): {r.get('title','')}: {r['criterion']}"
-            for r in current_rubrics
-        )
-        case_lines = []
-        for idx, hc in enumerate(hard_cases, 1):
-            sp_line = f" | z_speech: {hc['z_speech']}" if hc.get("z_speech") else ""
-            case_lines.append(
-                f"Case {idx}: Q={hc.get('question','')} | GT={hc.get('gt','')} | Pred={hc.get('pred','')} "
-                f"(correct={hc.get('correct')}, s_proc={hc.get('s_proc')})\n"
-                f"  Student <think>: {str(hc.get('think',''))[:350]}\n"
-                f"  z_all: {hc.get('z_all','')} | z_focus: {hc.get('z_focus','')}{sp_line}"
-            )
-        return (
-            "You are an expert Rubric Designer improving an audio-reasoning RL student.\n"
-            "Analyze these recent hard training cases (failures or suspected lucky prior guesses) where we give you "
-            "the Ground Truth AND the student's internal Layer-L_mid perceptual readouts.\n"
-            "Diagnose whether each case reflects: perception_blindness, acoustic_hallucination, attention_drift, "
-            "or lucky_prior_guess.\n"
-            f"Then propose AT MOST {max_add} concise, non-redundant new rubric criteria to add to the pool, and AT MOST "
-            f"{max_prune} non-seed rubric IDs (never prune R1 or R2) to retire.\n"
-            "Use the L_mid readouts ONLY to diagnose why a case failed. Phrase every new criterion in terms of the "
-            "candidate's <think> and the original audio; do NOT mention z_all, z_focus, z_speech, or any L_mid readout "
-            "in it.\n\n"
-            f"{INTUITION_READOUT_GUIDE}\n\n"
-            f"[Current Rubric Pool]:\n{cur_block}\n\n"
-            f"[Recent Hard Cases ({len(hard_cases)})]:\n" + "\n\n".join(case_lines) + "\n\n"
-            "Return strict JSON (no fences):\n"
-            "{\"diagnoses\": [{\"case\": 1, \"mode\": \"...\", \"reason\": \"...\"}], "
-            "\"add_rubrics\": [{\"title\": \"...\", \"category\": \"...\", \"criterion\": \"...\", \"weight\": 0.25}], "
-            "\"prune_ids\": [\"R3\"]}"
-        )
-
-    def synthesize_rubric_update(
-        self,
-        hard_cases: Sequence[Dict[str, Any]],
-        current_rubrics: Sequence[Dict[str, Any]],
-        max_add: int = 2,
-        max_prune: int = 2,
-    ) -> Optional[Dict[str, Any]]:
-        if not hard_cases:
+        verdicts = (self._call_json(prompt, audio_paths=audios) or {}).get("verdicts")
+        if not isinstance(verdicts, list) or len(verdicts) != n or not all(isinstance(v, dict) for v in verdicts):
             return None
-        prompt = self.build_rubric_update_prompt(hard_cases, current_rubrics, max_add=max_add, max_prune=max_prune)
-        # Attach up to 2 representative audio files when available locally on disk
-        audios = [hc["audio_path"] for hc in hard_cases[:2] if hc.get("audio_path") and Path(hc["audio_path"]).is_file()]
+        # Match by candidate ID, since the judge may reorder them; without usable IDs, trust the order.
+        by_id = {str(v.get("id", "")).strip().upper(): v for v in verdicts}
+        if all(f"C{i}" in by_id for i in range(1, n + 1)):
+            verdicts = [by_id[f"C{i}"] for i in range(1, n + 1)]
+        marks = [_rubric_marks(v.get("rubrics")) for v in verdicts]
+        # A rubric counts only if the judge graded every candidate on it.
+        passes = {r["id"]: [m[r["id"]] for m in marks] for r in rubrics if all(r["id"] in m for m in marks)}
+        overall = [_unit_score(v.get("score")) for v in verdicts]
+        if not passes and all(s is None for s in overall):
+            return None
+        return passes, overall, [str(v.get("note") or "")[:160] for v in verdicts]
+
+    # --- Method 3B: Per-Question Rubric Evolution ----------------------------
+
+    def build_rubric_proposal_prompt(
+        self,
+        question: str,
+        gt: str,
+        completions: Sequence[str],
+        correct: Optional[Sequence[bool]],
+        intuition: Dict[str, Any],
+        current_rubrics: Sequence[Dict[str, Any]],
+        max_new: int = 3,
+    ) -> str:
+        """Ask for new rubrics for ONE question, based on the student's current answers to it."""
+        cur_block = "\n".join(f"- {r['id']} ({r.get('title', '')}): {r['criterion']}" for r in current_rubrics)
+        return (
+            "You are an expert Rubric Designer improving an audio-reasoning RL student. Listen to the attached original "
+            "audio. You get ONE training question, its Ground Truth, its current rubrics, and the student's "
+            f"{len(completions)} current answers to it.\n"
+            "First diagnose what separates the better reasoning from the worse reasoning among these answers: "
+            "perception_blindness, acoustic_hallucination, attention_drift, or lucky_prior_guess.\n"
+            f"Then propose AT MOST {max_new} concise new rubric criteria for THIS question. Every new criterion must:\n"
+            "- separate these answers: some of them should pass it and some should fail it;\n"
+            "- be specific to this question and its audio, and cover something that the current rubrics do not;\n"
+            "- be checkable from the candidate's <think> and the original audio, and be phrased so that 'Yes' means "
+            "good reasoning;\n"
+            "- grade the reasoning, not the final answer: never name or hint at the correct option. A correct answer "
+            "can be a lucky guess, and a wrong answer can still be well grounded.\n"
+            "Return an empty list only if you cannot find such a criterion.\n"
+            "Use the L_mid readouts ONLY to diagnose why an answer failed; do NOT mention z_all, z_focus, z_speech, or "
+            "any L_mid readout in a criterion.\n\n"
+            f"{INTUITION_READOUT_GUIDE}\n\n"
+            f"[Question]: {question}\n"
+            f"[Ground Truth]: {gt or 'n/a'}\n\n"
+            f"{_readout_block(intuition)}\n\n"
+            f"[Current Rubrics of This Question]:\n{cur_block}\n\n"
+            f"[Candidate Answers]:\n{_candidate_block(completions, correct)}\n\n"
+            "Return strict JSON (no fences):\n"
+            "{\"diagnosis\": {\"mode\": \"...\", \"reason\": \"<short>\"}, "
+            "\"add_rubrics\": [{\"title\": \"...\", \"category\": \"...\", \"criterion\": \"...\", \"weight\": 0.25}]}"
+        )
+
+    def propose_rubrics(
+        self,
+        audio_path: str,
+        question: str,
+        gt: str,
+        completions: Sequence[str],
+        correct: Optional[Sequence[bool]],
+        intuition: Dict[str, Any],
+        current_rubrics: Sequence[Dict[str, Any]],
+        max_new: int = 3,
+    ) -> Optional[Dict[str, Any]]:
+        """Returns {"diagnosis": ..., "add_rubrics": [...]}, or None if the judge gave no usable reply."""
+        prompt = self.build_rubric_proposal_prompt(
+            question, gt, completions, correct, intuition, current_rubrics, max_new
+        )
+        audios = [audio_path] if (audio_path and Path(audio_path).is_file()) else []
         return self._call_json(prompt, audio_paths=audios)

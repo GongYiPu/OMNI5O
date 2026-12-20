@@ -1,3 +1,4 @@
+import http.client
 import json
 import sys
 import tempfile
@@ -75,37 +76,47 @@ class TestGeminiJudge(unittest.TestCase):
         proc_p2 = client.build_process_prompt("What words?", ["<think>door</think><answer>B</answer>"], intuition, SEED_RUBRICS)
         self.assertIn("Speaker says open the door", proc_p2)
 
-    def test_rubric_update_uses_readouts_for_diagnosis_only(self):
+    def test_rubric_proposal_prompt(self):
         client = GeminiJudgeClient(api_keys=["k1"])
-        case = {
-            "question": "Which animal?", "gt": "A", "pred": "B", "correct": False, "s_proc": 0.2,
-            "think": "a dog barks", "z_all": "A fox calling at night", "z_focus": "A short animal call",
-        }
-        prompt = client.build_rubric_update_prompt([case], SEED_RUBRICS)
-        # Case lines use the same names as the readout guide
-        self.assertIn("z_all: A fox calling at night", prompt)
-        self.assertIn("z_focus: A short animal call", prompt)
+        z = {"l_mid": 9, "z_all": "A fox calling at night", "z_focus": "A short animal call", "kept_spans": []}
+        answers = ["<think>a fox screams</think><answer>A</answer>", "<think>a dog barks</think><answer>B</answer>"]
+        prompt = client.build_rubric_proposal_prompt("Which animal?", "A", answers, [True, False], z, SEED_RUBRICS)
+        self.assertIn("[Ground Truth]: A", prompt)
+        self.assertIn("C1 [Answer: A, correct]", prompt)
+        self.assertIn("C2 [Answer: B, wrong]", prompt)
+        self.assertIn("AT MOST 3", prompt)
+        # Readouts help the diagnosis but never become a criterion
+        self.assertIn("(z_all): A fox calling at night", prompt)
+        self.assertIn("A short animal call", prompt)
         self.assertIn("do NOT mention z_all, z_focus, z_speech", prompt)
+        # The grading call must not see the ground truth or which answers were right
+        grading = client.build_process_prompt("Which animal?", answers, z, SEED_RUBRICS)
+        self.assertNotIn("Ground Truth", grading)
+        self.assertNotIn(", correct]", grading)
 
-    def test_score_process_batch_and_fallback(self):
+    def test_grade_process_batch(self):
         client = GeminiJudgeClient(api_keys=["k1"], max_retries=1)
-        intuition = {"l_mid": 9, "z_all": "rain", "z_focus": "rain", "z_speech": "", "kept_spans": []}
-        fake_resp = {
-            "verdicts": [
-                {"id": "C1", "rubrics": {"R1": "Yes", "R2": "Yes", "R3": "Yes", "R4": "Yes"}, "score": 0.9, "note": "grounded"},
-                {"id": "C2", "rubrics": {"R1": "No", "R2": "No", "R3": "No", "R4": "No"}, "score": 0.1, "note": "prior guess"},
+        reply = {
+            "verdicts": [  # out of order, mixed key styles, R3 graded for one candidate only
+                {"id": "C2", "rubrics": {"r1": "no", "R2 (Anti-Prior)": "No", "R3": "Yes"}, "score": 0.1, "note": "guess"},
+                {"id": "C1", "rubrics": {"R1": "Yes", "R2": "Yes"}, "score": 0.9, "note": "grounded"},
             ]
         }
-        with patch.object(client, "_call_json", return_value=fake_resp):
-            scores, notes = client.score_process_batch("", "Weather?", ["c1", "c2"], intuition, SEED_RUBRICS)
-        self.assertAlmostEqual(scores[0], 0.95)
-        self.assertAlmostEqual(scores[1], 0.05)
-        self.assertEqual(notes, ["grounded", "prior guess"])
+        with patch.object(client, "_call_json", return_value=reply):
+            passes, overall, notes = client.grade_process_batch("", "Weather?", ["c1", "c2"], {}, SEED_RUBRICS)
+        self.assertEqual(passes, {"R1": [True, False], "R2": [True, False]})
+        self.assertEqual(overall, [0.9, 0.1])
+        self.assertEqual(notes, ["grounded", "guess"])
 
-        with patch.object(client, "_call_json", return_value=None):
-            fb_scores, fb_notes = client.score_process_batch("", "Weather?", ["c1", "c2"], intuition, SEED_RUBRICS)
-        self.assertEqual(fb_scores, [0.5, 0.5])
-        self.assertEqual(fb_notes, ["", ""])
+        for bad in (None, {"verdicts": reply["verdicts"][:1]}, {"verdicts": ["C1", "C2"]}, {"verdicts": [{}, {}]}):
+            with patch.object(client, "_call_json", return_value=bad):
+                self.assertIsNone(client.grade_process_batch("", "Weather?", ["c1", "c2"], {}, SEED_RUBRICS))
+
+    def test_dropped_connection_does_not_stop_training(self):
+        client = GeminiJudgeClient(api_keys=["k1"], max_retries=2)
+        for error in (ConnectionResetError("reset"), http.client.IncompleteRead(b""), TimeoutError("slow")):
+            with patch.object(client, "_post_json", side_effect=error), patch("omni5o.gemini_judge.time.sleep"):
+                self.assertIsNone(client._call_json("prompt"))
 
 
 if __name__ == "__main__":

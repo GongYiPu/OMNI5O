@@ -1,10 +1,11 @@
 #!/bin/bash
-# OMNI5O 400-step GRPO launcher aligned with AudioRubrics 7B + Gemini-3.1-Pro:
+# OMNI5O slow-version 400-step GRPO launcher aligned with AudioRubrics 7B + Gemini-3.1-Pro:
 #   Student : Qwen2.5-Omni-7B (28L -> auto L_mid=9, L_qk=[7,9,19])
 #   Judge   : Gemini-3.1-Pro  (gemini-3.1-pro-preview, reasoning=low)
 #   Data    : AudioRubrics training datasets (configs/datasets_audiorubrics.json: AVQA by default,
 #             or pass DATA=/path/to/train.json to point at any AudioRubrics/Clotho manifest)
-#   Budget  : MAX_STEPS=400, SAVE_STEPS=100, RUBRIC_UPDATE_EVERY=100
+#   Rubrics : one evolving set per question, two judge calls per question (propose, then grade)
+#   Budget  : MAX_STEPS=400, SAVE_STEPS=100
 #
 # Dry-run inspect:
 #   DRY_RUN=1 GEMINI_API_KEY=dummy bash scripts/run_omni5o_7b.sh
@@ -33,9 +34,8 @@ fi
 export SEED="${SEED:-42}"
 export MAX_STEPS="${MAX_STEPS:-400}"
 export SAVE_STEPS="${SAVE_STEPS:-100}"
-export RUBRIC_UPDATE_EVERY="${RUBRIC_UPDATE_EVERY:-100}"
-export RUBRIC_POOL_CAPACITY="${RUBRIC_POOL_CAPACITY:-8}"
-export RUBRIC_UPDATE_BATCH="${RUBRIC_UPDATE_BATCH:-16}"
+export RUBRIC_TOP_K="${RUBRIC_TOP_K:-5}"       # rubrics per question that count in the reward
+export RUBRIC_MAX_NEW="${RUBRIC_MAX_NEW:-3}"   # new rubrics proposed per question per visit
 
 export BOTTLENECK_LAYER="${BOTTLENECK_LAYER:--1}"   # -1 = auto round(N/3): 9 for 28L 7B
 export QK_LAYERS="${QK_LAYERS:-}"                   # empty = auto [7,9,19] for 28L 7B
@@ -72,7 +72,7 @@ export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:T
 export MASTER_PORT="${MASTER_PORT:-12490}"
 
 WORK_ROOT="${WORK_ROOT:-$WORK_DIR/runs}"
-RUN_NAME="${RUN_NAME:-omni5o_7b_gemini31_400_seed${SEED}}"
+RUN_NAME="${RUN_NAME:-omni5o_7b_slow_gemini31_400_seed${SEED}}"
 LOG_PATH="${LOG_PATH:-$WORK_ROOT/$RUN_NAME}"
 AVQA_TRAIN="${AVQA_TRAIN:-${DATA:-}}"
 if [ -n "$AVQA_TRAIN" ]; then
@@ -80,7 +80,7 @@ if [ -n "$AVQA_TRAIN" ]; then
 else
   DATASETS_JSON="${DATASETS_JSON:-$WORK_DIR/configs/datasets_audiorubrics.json}"
 fi
-RUBRIC_POOL_PATH="${RUBRIC_POOL_PATH:-$LOG_PATH/rubric_pool.json}"
+QUESTION_RUBRICS_PATH="${QUESTION_RUBRICS_PATH:-$LOG_PATH/question_rubrics.jsonl}"
 DRY="${DRY_RUN:-}"
 
 if [ -z "$DRY" ]; then
@@ -153,10 +153,9 @@ CMD=(
   --judge_workers "$JUDGE_WORKERS"
   --decoupled_lambda "$DECOUPLED_LAMBDA"
   --use_judge_factuality "$USE_JUDGE_FACTUALITY"
-  --rubric_pool_path "$RUBRIC_POOL_PATH"
-  --rubric_update_every "$RUBRIC_UPDATE_EVERY"
-  --rubric_pool_capacity "$RUBRIC_POOL_CAPACITY"
-  --rubric_update_batch "$RUBRIC_UPDATE_BATCH"
+  --question_rubrics_path "$QUESTION_RUBRICS_PATH"
+  --rubric_top_k "$RUBRIC_TOP_K"
+  --rubric_max_new "$RUBRIC_MAX_NEW"
   --adv_std_floor "${ADV_STD_FLOOR:-0.05}"
 )
 

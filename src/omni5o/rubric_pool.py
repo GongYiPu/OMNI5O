@@ -1,8 +1,12 @@
-"""OMNI5O Dynamic Rubric Pool (Method 3B).
+"""OMNI5O per-question evolving rubrics (Method 3B, slow-version).
 
-Persists the active rubric pool R_t atomically to JSON, buffers informative
-hard cases (lucky prior-guess candidates and incorrect rollouts) via fcntl-locked
-JSONL, and coordinates rank-0 Gemini-3.1-Pro updates + cross-rank reloads.
+Every training question owns a rubric set that starts from SEED_RUBRICS. Each time the
+question is sampled, the judge proposes new rubrics from the student's current answers and
+then grades those answers on the old and new rubrics. Only rubrics that separate the answers
+count in the reward, and they are kept for the next time the same question comes up.
+
+All sets live in one append-only JSONL file (one line per visit) that every rank reads and
+writes under an fcntl lock, so a set survives both a change of rank and a restart.
 """
 from __future__ import annotations
 
@@ -11,10 +15,10 @@ try:
 except ImportError:  # pragma: no cover
     fcntl = None
 import json
-import os
+import re
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 SEED_RUBRICS: List[Dict[str, Any]] = [
@@ -76,191 +80,203 @@ def _normalize_weights(rubrics: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return [{**r, "weight": max(0.0, float(r.get("weight", 0.0))) / total} for r in rubrics]
 
 
-class DynamicRubricPool:
-    """Thread-safe, multi-rank-safe evolving rubric pool for OMNI5O."""
+# Carried over on every visit, so the core grounding and anti-prior checks are never lost.
+ANCHOR_IDS = ("R1", "R2")
+# The z readouts are reference information for the judge, never a rubric.
+_READOUT_MENTION = re.compile(r"z_all|z_focus|z_speech|l_mid|readout", re.IGNORECASE)
 
-    def __init__(
-        self,
-        pool_path: str,
-        hard_cases_path: Optional[str] = None,
-        capacity: int = 8,
-    ):
-        self.pool_path = Path(pool_path)
-        self.hard_cases_path = Path(hard_cases_path) if hard_cases_path else self.pool_path.with_name("hard_cases.jsonl")
-        self.history_path = self.pool_path.with_name("rubric_history.jsonl")
-        self.capacity = max(3, int(capacity))
+
+def accept_new_rubrics(
+    proposals: Any,
+    current: Sequence[Dict[str, Any]],
+    next_id: int,
+    max_new: int,
+    step: int = 0,
+) -> List[Dict[str, Any]]:
+    """Turn the judge's proposals into rubrics, skipping malformed, repeated or readout-based ones."""
+    seen = {str(r.get(k, "")).strip().lower() for r in current for k in ("title", "criterion")}
+    accepted: List[Dict[str, Any]] = []
+    for item in proposals if isinstance(proposals, list) else []:
+        if len(accepted) >= max_new:
+            break
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        criterion = str(item.get("criterion") or "").strip()
+        if not criterion or criterion.lower() in seen or (title and title.lower() in seen):
+            continue
+        if _READOUT_MENTION.search(f"{title} {criterion}"):
+            continue
+        try:
+            weight = float(item.get("weight", 0.25))
+        except (TypeError, ValueError):
+            weight = 0.25
+        rid = f"R{next_id + len(accepted)}"
+        accepted.append(
+            {
+                "id": rid,
+                "title": title or f"Criterion {rid}",
+                "category": str(item.get("category") or "adaptive").strip(),
+                "criterion": criterion,
+                "weight": min(weight, 0.5) if weight > 0 else 0.25,
+                "origin": f"step_{step}",
+            }
+        )
+        seen.update((title.lower(), criterion.lower()))
+    return accepted
+
+
+def select_discriminative(
+    rubrics: Sequence[Dict[str, Any]], passes: Dict[str, List[bool]], top_k: int
+) -> List[Dict[str, Any]]:
+    """Rubrics that some answers pass and others fail, most even split first, at most top_k."""
+
+    def variance(r: Dict[str, Any]) -> float:
+        marks = passes.get(r["id"]) or [False]
+        p = sum(marks) / len(marks)
+        return p * (1.0 - p)
+
+    varied = [r for r in rubrics if variance(r) > 0]
+    return sorted(varied, key=lambda r: (-variance(r), -float(r["weight"])))[:top_k]
+
+
+def process_scores(
+    rubrics: Sequence[Dict[str, Any]], passes: Dict[str, List[bool]], overall: Sequence[Optional[float]]
+) -> List[float]:
+    """Per answer: mean of the weighted rubric pass rate and the judge's own score, or whichever exists."""
+    graded = [r for r in rubrics if r["id"] in passes]
+    total = sum(float(r["weight"]) for r in graded)
+    scores = []
+    for i, own in enumerate(overall):
+        rate = sum(float(r["weight"]) for r in graded if passes[r["id"]][i]) / total if total > 0 else None
+        parts = [x for x in (rate, own) if x is not None]
+        scores.append(sum(parts) / len(parts) if parts else 0.5)
+    return scores
+
+
+class QuestionRubricStore:
+    """Rubric sets keyed by question, shared by all ranks through one append-only JSONL file."""
+
+    STAT_KEYS = ("questions", "new_rubrics", "used_rubrics", "propose_failed", "score_failed")
+
+    def __init__(self, path: str, top_k: int = 5, max_new: int = 3):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.top_k = max(1, int(top_k))
+        self.max_new = max(0, int(max_new))
         self._lock = threading.Lock()
-        self.version: int = 0
-        self.next_id: int = len(SEED_RUBRICS) + 1
-        self.rubrics: List[Dict[str, Any]] = _normalize_weights([dict(r) for r in SEED_RUBRICS])
-        self._last_update_case_count: int = 0
-        self._ensure_initialized()
+        self._records: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._offset = 0
+        self._stats = dict.fromkeys(self.STAT_KEYS, 0)
 
-    def _ensure_initialized(self) -> None:
-        self.pool_path.parent.mkdir(parents=True, exist_ok=True)
-        if self.pool_path.exists() and self.pool_path.stat().st_size > 0:
-            self.refresh()
-        else:
-            self._atomic_save()
-
-    def _atomic_save(self) -> None:
-        payload = {
-            "version": self.version,
-            "next_id": self.next_id,
-            "last_update_case_count": self._last_update_case_count,
-            "rubrics": _normalize_weights(self.rubrics),
-        }
-        tmp = self.pool_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False))
-        os.replace(tmp, self.pool_path)
-
-    def refresh(self) -> None:
-        """Reload latest pool state from disk (called across ranks after barrier)."""
-        with self._lock:
-            if not self.pool_path.exists():
-                return
+    def _read_new_lines(self) -> None:
+        """Load what any rank appended since the last read; an unfinished last line waits."""
+        if not self.path.exists():
+            return
+        with open(self.path, "rb") as f:
+            f.seek(self._offset)
+            chunk = f.read()
+        chunk = chunk[: chunk.rfind(b"\n") + 1]
+        self._offset += len(chunk)
+        for line in chunk.splitlines():
             try:
-                data = json.loads(self.pool_path.read_text())
-            except Exception:
-                return
-            rubrics = data.get("rubrics")
-            if isinstance(rubrics, list) and rubrics:
-                self.version = int(data.get("version", self.version))
-                self.next_id = int(data.get("next_id", self.next_id))
-                self._last_update_case_count = int(data.get("last_update_case_count", 0))
-                self.rubrics = _normalize_weights([dict(r) for r in rubrics])
+                rec = json.loads(line)
+                self._records[(rec["problem_id"], rec["question"])] = {
+                    k: rec[k] for k in ("rubrics", "visit", "next_id")
+                }
+            except (ValueError, KeyError, TypeError):
+                continue
 
-    def active_rubrics(self) -> List[Dict[str, Any]]:
-        with self._lock:
-            return [dict(r) for r in self.rubrics]
-
-    @staticmethod
-    def is_hard_case(correct: bool, s_proc: float, prior_thresh: float = 0.6) -> bool:
-        """Select informative cases for offline rubric updates.
-
-        Includes wrong rollouts and suspected lucky prior guesses (correct answer
-        despite low process/grounding score).
-        """
-        return (not bool(correct)) or (float(s_proc) < float(prior_thresh))
-
-    def record_hard_case(self, record: Dict[str, Any], force: bool = False) -> bool:
-        """Append a hard case safely across workers/ranks using fcntl file lock."""
-        if not force and not self.is_hard_case(record.get("correct", True), record.get("s_proc", 1.0)):
-            return False
-        self.hard_cases_path.parent.mkdir(parents=True, exist_ok=True)
-        line = json.dumps(record, ensure_ascii=False) + "\n"
-        with open(self.hard_cases_path, "a", encoding="utf-8") as f:
+    def _append(self, record: Dict[str, Any]) -> None:
+        line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+        with open(self.path, "ab") as f:
             if fcntl is not None:
                 fcntl.flock(f, fcntl.LOCK_EX)
             try:
                 f.write(line)
+                f.flush()  # before the lock is released
             finally:
                 if fcntl is not None:
                     fcntl.flock(f, fcntl.LOCK_UN)
-        return True
 
-    def load_recent_hard_cases(self, limit: int = 16, only_new: bool = True) -> List[Dict[str, Any]]:
-        if not self.hard_cases_path.exists():
-            return []
-        lines = [ln.strip() for ln in self.hard_cases_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        if only_new:
-            lines = lines[self._last_update_case_count :]
-        if limit > 0 and len(lines) > limit:
-            lines = lines[-limit:]
-        out = []
-        for ln in lines:
-            try:
-                out.append(json.loads(ln))
-            except Exception:
-                continue
-        return out
-
-    def total_hard_cases(self) -> int:
-        if not self.hard_cases_path.exists():
-            return 0
-        with open(self.hard_cases_path, encoding="utf-8") as f:
-            return sum(1 for ln in f if ln.strip())
-
-    def apply_updates(
-        self,
-        add_rubrics: Sequence[Dict[str, Any]],
-        prune_ids: Sequence[str] = (),
-        step: int = 0,
-        diagnoses: Any = None,
-    ) -> Dict[str, Any]:
-        """Apply Gemini-synthesized add/prune updates within capacity and persist."""
+    def rubrics_for(self, problem_id: str, question: str) -> Tuple[List[Dict[str, Any]], int, int]:
+        """This question's (rubrics, past visits, next free rubric number); the seeds if it is new."""
         with self._lock:
-            prune_set = {str(pid).strip() for pid in prune_ids if str(pid).strip()}
-            # Keep seed R1/R2 anchored so core grounding + anti-prior never get pruned away.
-            protected = {"R1", "R2"}
-            kept = [r for r in self.rubrics if (r["id"] not in prune_set) or (r["id"] in protected)]
-            pruned_count = len(self.rubrics) - len(kept)
+            self._read_new_lines()
+            rec = self._records.get((problem_id, question))
+        if rec is None:
+            return _normalize_weights([dict(r) for r in SEED_RUBRICS]), 0, len(SEED_RUBRICS) + 1
+        return [dict(r) for r in rec["rubrics"]], int(rec["visit"]), int(rec["next_id"])
 
-            existing_titles = {r.get("title", "").strip().lower() for r in kept}
-            existing_criteria = {r.get("criterion", "").strip().lower() for r in kept}
-            added = []
-            for item in add_rubrics:
-                title = str(item.get("title", "")).strip()
-                criterion = str(item.get("criterion", "")).strip()
-                if not criterion or criterion.lower() in existing_criteria:
-                    continue
-                if title and title.lower() in existing_titles:
-                    continue
-                if len(kept) >= self.capacity:
-                    # Drop oldest non-protected dynamic criterion to respect capacity
-                    drop_idx = next((i for i, r in enumerate(kept) if r["id"] not in protected), None)
-                    if drop_idx is None:
-                        break
-                    kept.pop(drop_idx)
-                rid = f"R{self.next_id}"
-                self.next_id += 1
-                new_r = {
-                    "id": rid,
-                    "title": title or f"Criterion {rid}",
-                    "category": str(item.get("category", "adaptive")).strip() or "adaptive",
-                    "criterion": criterion,
-                    "weight": float(item.get("weight", 0.25) or 0.25),
-                    "origin": f"step_{step}",
-                }
-                kept.append(new_r)
-                added.append(new_r)
-                existing_titles.add(new_r["title"].lower())
-                existing_criteria.add(criterion.lower())
-
-            self.rubrics = _normalize_weights(kept)
-            self.version += 1
-            self._last_update_case_count = self.total_hard_cases()
-            self._atomic_save()
-
-            event = {
-                "step": int(step),
-                "version": self.version,
-                "pruned": pruned_count,
-                "added": [a["id"] for a in added],
-                "active_ids": [r["id"] for r in self.rubrics],
-                "diagnoses": diagnoses,
-            }
-            with open(self.history_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(event, ensure_ascii=False) + "\n")
-            return event
-
-    def maybe_update_with_judge(
+    def evolve_and_score(
         self,
-        step: int,
-        judge_client: Any,
-        min_cases: int = 4,
-        limit: int = 16,
-    ) -> Optional[Dict[str, Any]]:
-        """Rank-0 offline rubric pool update driven by Gemini-3.1-Pro failure diagnosis."""
-        cases = self.load_recent_hard_cases(limit=limit, only_new=True)
-        if len(cases) < min_cases:
-            return None
-        proposal = judge_client.synthesize_rubric_update(cases, self.active_rubrics())
-        if not proposal:
-            return None
-        return self.apply_updates(
-            add_rubrics=proposal.get("add_rubrics", []),
-            prune_ids=proposal.get("prune_ids", []),
-            step=step,
-            diagnoses=proposal.get("diagnoses"),
+        judge: Any,
+        problem_id: str,
+        question: str,
+        audio_path: str,
+        gt: str,
+        completions: Sequence[str],
+        correct: Optional[Sequence[bool]],
+        intuition: Dict[str, Any],
+        step: int = 0,
+    ) -> Dict[str, Any]:
+        """Evolve one question's rubrics on the student's current answers and score those answers.
+
+        Two judge calls: the first sees the ground truth and proposes new rubrics; the second grades
+        every answer on the old and new rubrics without seeing the ground truth.
+        """
+        current, visits, next_id = self.rubrics_for(problem_id, question)
+        proposal = judge.propose_rubrics(
+            audio_path, question, gt, completions, correct, intuition, current, self.max_new
         )
+        new = accept_new_rubrics((proposal or {}).get("add_rubrics"), current, next_id, self.max_new, step)
+        rubrics = _normalize_weights([*current, *new])
+
+        graded = judge.grade_process_batch(audio_path, question, completions, intuition, rubrics)
+        if graded is None:  # neutral scores, and the question keeps the set it had
+            self._count(questions=1, propose_failed=proposal is None, score_failed=1)
+            n = len(completions)
+            return {"scores": [0.5] * n, "notes": [""] * n, "visit": visits, "judge_ok": False}
+
+        passes, overall, notes = graded
+        used = select_discriminative(rubrics, passes, self.top_k)
+        kept = current
+        if used:
+            kept_ids = {*ANCHOR_IDS, *(r["id"] for r in used)}
+            kept = _normalize_weights([r for r in rubrics if r["id"] in kept_ids])
+        self._append(
+            {
+                "step": int(step),
+                "problem_id": problem_id,
+                "question": question,
+                "visit": visits + 1,
+                "next_id": next_id + len(new),
+                "diagnosis": (proposal or {}).get("diagnosis"),
+                "new_rubrics": new,
+                "used_ids": [r["id"] for r in used],
+                "correct": None if correct is None else [bool(c) for c in correct],
+                "passes": {rid: [int(m) for m in marks] for rid, marks in passes.items()},
+                "rubrics": kept,
+            }
+        )
+        self._count(
+            questions=1, new_rubrics=len(new), used_rubrics=len(used), propose_failed=proposal is None
+        )
+        return {
+            "scores": process_scores(used or rubrics, passes, overall),
+            "notes": notes,
+            "visit": visits + 1,
+            "judge_ok": True,
+        }
+
+    def _count(self, **increments: int) -> None:
+        with self._lock:
+            for key, value in increments.items():
+                self._stats[key] += int(value)
+
+    def pop_stats(self) -> List[int]:
+        """Counts since the last call, in STAT_KEYS order."""
+        with self._lock:
+            out = [self._stats[k] for k in self.STAT_KEYS]
+            self._stats = dict.fromkeys(self.STAT_KEYS, 0)
+        return out
