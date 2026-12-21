@@ -65,7 +65,9 @@ class TestQuestionRubrics(unittest.TestCase):
         # "Pitch" separates the four answers, "Echo" does not; every seed is passed by all of them
         judge = FakeJudge({"add_rubrics": [rubric("Echo"), rubric("Pitch")]}, {"Pitch": [True, False, False, False]})
         out = visit(store, judge)
-        self.assertEqual(out["scores"], [1.0, 0.0, 0.0, 0.0])  # only the separating rubric counts
+        # R1 (0.35) + R2 (0.25) always count alongside discriminative Pitch (0.25), normalized over 0.85
+        for got, want in zip(out["scores"], [1.0, 0.6 / 0.85, 0.6 / 0.85, 0.6 / 0.85]):
+            self.assertAlmostEqual(got, want)
         self.assertEqual(store.pop_stats(), [1, 2, 1, 0, 0])
         self.assertEqual(store.pop_stats(), [0, 0, 0, 0, 0])
 
@@ -97,7 +99,9 @@ class TestQuestionRubrics(unittest.TestCase):
     def test_judge_failures_are_neutral_and_counted(self):
         store = QuestionRubricStore(self.path)
         out = visit(store, FakeJudge(None, {"Reasoning Focus on Decisive Evidence": [True, False, True, False]}))
-        self.assertEqual(out["scores"], [1.0, 0.0, 1.0, 0.0])  # no proposal: grade on the current set
+        # R1 (0.35) + R2 (0.25) always count alongside discriminative R3 (0.20), normalized over 0.80
+        for got, want in zip(out["scores"], [1.0, 0.6 / 0.8, 1.0, 0.6 / 0.8]):
+            self.assertAlmostEqual(got, want)
         self.assertEqual(store.pop_stats(), [1, 0, 1, 1, 0])
         before = store.rubrics_for("q1", "Which animal?")
         out = visit(store, FakeJudge({"add_rubrics": [rubric("Pitch")]}, None))
@@ -140,6 +144,22 @@ class TestQuestionRubrics(unittest.TestCase):
         self.assertEqual([r["id"] for r in select_discriminative(rubrics, passes, 5)], ["R2", "R3"])
         self.assertEqual([r["id"] for r in select_discriminative(rubrics, passes, 1)], ["R2"])
         self.assertEqual(process_scores([], {}, [0.2, None]), [0.2, 0.5])
+
+    def test_anchors_always_participate_in_current_scoring(self):
+        store = QuestionRubricStore(self.path)
+        judge = FakeJudge(
+            None,
+            {
+                "Auditory Evidence Identification & Grounding": [False] * 4,
+                "Cross-Cue Verification & Anti-Prior Consistency": [False] * 4,
+                "Reasoning Focus on Decisive Evidence": [True, True, False, False],
+                "Reasoning Clarity, Flow & Answer Consistency": [True] * 4,
+            },
+        )
+        out = visit(store, judge)
+        # R1 (0.35) and R2 (0.25) are both False for all rollouts, yet still dilute R3 (0.20) over 0.80
+        for got, want in zip(out["scores"], [0.2 / 0.8, 0.2 / 0.8, 0.0, 0.0]):
+            self.assertAlmostEqual(got, want)
 
 
 if __name__ == "__main__":

@@ -262,8 +262,13 @@ class QuestionRubricStore:
         self._count(
             questions=1, new_rubrics=len(new), used_rubrics=len(used), propose_failed=proposal is None
         )
+        if used:
+            score_ids = {*ANCHOR_IDS, *(r["id"] for r in used)}
+            scored = [r for r in rubrics if r["id"] in score_ids]
+        else:
+            scored = rubrics
         return {
-            "scores": process_scores(used or rubrics, passes, overall),
+            "scores": process_scores(scored, passes, overall),
             "notes": notes,
             "visit": visits + 1,
             "judge_ok": True,

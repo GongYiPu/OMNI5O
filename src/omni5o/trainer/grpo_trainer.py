@@ -253,7 +253,20 @@ class OMNI5OGRPOTrainer(Trainer):
 
         rollout_t = float(os.getenv("ROLLOUT_TEMPERATURE", 1.0))
         rollout_p = float(os.getenv("ROLLOUT_TOP_P", 0.95))
-        self.generation_config = GenerationConfig(
+        tok = getattr(self.processing_class, "tokenizer", self.processing_class)
+        im_end_id = tok.convert_tokens_to_ids("<|im_end|>") if hasattr(tok, "convert_tokens_to_ids") else None
+        raw_eos = self.processing_class.eos_token_id
+        eos_ids = list(raw_eos) if isinstance(raw_eos, (list, tuple)) else ([raw_eos] if raw_eos is not None else [])
+        if (
+            isinstance(im_end_id, int)
+            and im_end_id >= 0
+            and im_end_id != getattr(tok, "unk_token_id", None)
+            and im_end_id not in eos_ids
+        ):
+            eos_ids.append(im_end_id)
+        self._eos_token_ids = eos_ids
+        gen_eos = eos_ids[0] if len(eos_ids) == 1 else (eos_ids if eos_ids else None)
+        gen_kwargs = dict(
             max_new_tokens=self.max_completion_length,
             do_sample=True,
             top_p=rollout_p,
@@ -261,6 +274,9 @@ class OMNI5OGRPOTrainer(Trainer):
             num_return_sequences=self.num_generations,
             pad_token_id=pad_token_id,
         )
+        if gen_eos is not None:
+            gen_kwargs["eos_token_id"] = gen_eos
+        self.generation_config = GenerationConfig(**gen_kwargs)
 
         arg = lambda name, default: getattr(script_args, name, default)  # noqa: E731
         self.omni5o_enabled = bool(arg("omni5o_enabled", True))
@@ -454,7 +470,10 @@ class OMNI5OGRPOTrainer(Trainer):
         prompt_length = prompt_ids.size(1)
         completion_ids = prompt_completion_ids[:, prompt_length:]
 
-        is_eos = completion_ids == self.processing_class.eos_token_id
+        is_eos = torch.zeros_like(completion_ids, dtype=torch.bool)
+        for tid in (self._eos_token_ids or [self.processing_class.eos_token_id]):
+            if tid is not None:
+                is_eos |= completion_ids == tid
         eos_idx = torch.full((is_eos.size(0),), is_eos.size(1), dtype=torch.long, device=device)
         eos_idx[is_eos.any(dim=1)] = is_eos.int().argmax(dim=1)[is_eos.any(dim=1)]
         seq_idx = torch.arange(is_eos.size(1), device=device).expand(is_eos.size(0), -1)
@@ -476,7 +495,7 @@ class OMNI5OGRPOTrainer(Trainer):
             else:
                 ref_per_token_logps = per_token_logps.detach()
 
-        x_ratio = ref_per_token_logps.detach() - per_token_logps
+        x_ratio = (ref_per_token_logps.detach() - per_token_logps).clamp(-20.0, 20.0)
         per_token_kl = torch.exp(x_ratio) - x_ratio - 1
 
         completion_texts = self.processing_class.batch_decode(completion_ids, skip_special_tokens=True)
@@ -504,6 +523,15 @@ class OMNI5OGRPOTrainer(Trainer):
         for fi, rf in enumerate(self.reward_funcs):
             out_r = rf(completions=completions, kwargs_list=reward_kwargs)
             rewards_per_func[:, fi] = torch.tensor(out_r, dtype=torch.float32, device=device)
+        if any("_omni5o_s_proc" in kw for kw in reward_kwargs):
+            from omni5o.reward import compute_accuracy_gate
+
+            gates = torch.tensor(compute_accuracy_gate(reward_kwargs), dtype=torch.float32, device=device)
+            for fi, rf in enumerate(self.reward_funcs):
+                rf_name = rf.__name__ if hasattr(rf, "__name__") else (rf.func.__name__ if hasattr(rf, "func") else "")
+                if rf_name == "accuracy_reward":
+                    rewards_per_func[:, fi] = rewards_per_func[:, fi] * gates
+            self._metrics["omni5o/acc_gate"].append(self.accelerator.gather(gates).mean().item())
         rewards = rewards_per_func.sum(dim=1)
 
         if omni5o_intuition is not None:
@@ -517,12 +545,11 @@ class OMNI5OGRPOTrainer(Trainer):
 
         mean_g = rewards.view(B, self.num_generations).mean(dim=1).repeat_interleave(self.num_generations, dim=0)
         std_g = rewards.view(B, self.num_generations).std(dim=1).repeat_interleave(self.num_generations, dim=0)
-        denom = (torch.clamp(std_g, min=self.adv_std_floor) if self.adv_std_floor > 0 else std_g) + 1e-4
-        advantages = (rewards - mean_g) / denom
+        advantages = rewards - mean_g
 
         pg_term = -torch.exp(per_token_logps - per_token_logps.detach()) * advantages.unsqueeze(1)
         per_token_loss = pg_term + self.beta * per_token_kl
-        loss = ((per_token_loss * completion_mask).sum(dim=1) / completion_mask.sum(dim=1).clamp(min=1)).mean()
+        loss = (per_token_loss * completion_mask).sum() / completion_mask.sum().clamp(min=1)
 
         self._metrics["completion_length"].append(self.accelerator.gather(completion_mask.sum(1)).float().mean().item())
         rpf_mean = self.accelerator.gather(rewards_per_func).mean(0)
@@ -531,7 +558,7 @@ class OMNI5OGRPOTrainer(Trainer):
             self._metrics[f"rewards/{name}"].append(rpf_mean[fi].item())
         self._metrics["reward"].append(self.accelerator.gather(rewards).mean().item())
         self._metrics["reward_std"].append(self.accelerator.gather(std_g).mean().item())
-        mean_kl = ((per_token_kl * completion_mask).sum(dim=1) / completion_mask.sum(dim=1).clamp(min=1)).mean()
+        mean_kl = (per_token_kl * completion_mask).sum() / completion_mask.sum().clamp(min=1)
         self._metrics["kl"].append(self.accelerator.gather(mean_kl).mean().item())
         return loss
 

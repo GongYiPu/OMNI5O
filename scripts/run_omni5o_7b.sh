@@ -57,7 +57,7 @@ export OVERTHINK_LMAX="${OVERTHINK_LMAX:-256}"
 
 export DEEPSPEED_CONFIG="${DEEPSPEED_CONFIG:-$WORK_DIR/configs/zero3.json}"
 export ATTN_IMPL="${ATTN_IMPL:-sdpa}"
-export BETA="${BETA:-0.02}"   # > 0 keeps frozen ref_model active for KL and Ch2 bottleneck decoding
+export BETA="${BETA:-0.01}"   # > 0 keeps frozen ref_model active for KL and Ch2 bottleneck decoding
 export LEARNING_RATE="${LEARNING_RATE:-1e-6}"
 export NUM_GENERATIONS="${NUM_GENERATIONS:-8}"
 export GRAD_ACCUM="${GRAD_ACCUM:-2}"

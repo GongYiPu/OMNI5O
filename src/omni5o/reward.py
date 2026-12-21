@@ -168,6 +168,14 @@ def overthinking_penalty_reward(
     return rewards
 
 
+def compute_accuracy_gate(reward_kwargs: List[Dict[str, Any]]) -> List[float]:
+    """Per-rollout gate in [0.5, 1.0] from Head 2 process score `s_proc`."""
+    return [
+        0.5 + 0.5 * float(kw["_omni5o_s_proc"]) if "_omni5o_s_proc" in kw else 1.0
+        for kw in reward_kwargs
+    ]
+
+
 def omni5o_decoupled_reward(
     completions: List[Any],
     kwargs_list: List[Dict[str, Any]],
@@ -250,6 +258,7 @@ def omni5o_decoupled_reward(
 
         for local_i, global_i in enumerate(indices):
             s_proc = float(s_proc_list[local_i])
+            kwargs_list[global_i]["_omni5o_s_proc"] = s_proc
             if s_fact_list is not None:
                 val = combine_decoupled_scores(s_fact_list[local_i], s_proc, lam=decoupled_lambda)
             else:
@@ -288,7 +297,20 @@ def omni5o_decoupled_reward(
     if output_dir and log_records:
         out_p = pth(output_dir) / "omni5o_judge_log.jsonl"
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        with open(out_p, "a", encoding="utf-8") as f:
-            for rec in log_records:
-                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        lock_key = str(out_p)
+        with _file_locks_lock:
+            if lock_key not in _file_locks:
+                _file_locks[lock_key] = threading.Lock()
+            file_lock = _file_locks[lock_key]
+        payload = "".join(json.dumps(rec, ensure_ascii=False) + "\n" for rec in log_records)
+        with file_lock:
+            with open(out_p, "a", encoding="utf-8") as f:
+                if fcntl is not None:
+                    fcntl.flock(f, fcntl.LOCK_EX)
+                try:
+                    f.write(payload)
+                    f.flush()
+                finally:
+                    if fcntl is not None:
+                        fcntl.flock(f, fcntl.LOCK_UN)
     return rewards

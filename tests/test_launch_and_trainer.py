@@ -48,7 +48,7 @@ class TestLaunchAndCompile(unittest.TestCase):
         self.assertIn("--rubric_top_k 5", cmd)
         self.assertIn("--rubric_max_new 3", cmd)
         self.assertIn("omni5o_7b_slow_gemini31_400_seed42/question_rubrics.jsonl", cmd)
-        self.assertIn("--beta 0.02", cmd)
+        self.assertIn("--beta 0.01", cmd)
         self.assertIn("omni5o_judge", cmd)
 
     def test_dry_run_eval_audiorubrics_and_server66(self):
@@ -114,6 +114,27 @@ class TestLaunchAndCompile(unittest.TestCase):
         too_long = [[{"content": f"<think>{long_words}</think><answer>A</answer>"}]]
         self.assertEqual(overthinking_penalty_reward(short, reward_weight=0.05, l_max=256), [0.0])
         self.assertLess(overthinking_penalty_reward(too_long, reward_weight=0.05, l_max=256)[0], 0.0)
+
+    def test_accuracy_gate_math(self):
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            self.skipTest("torch required for reward module import")
+        sys.path.insert(0, str(ROOT / "src"))
+        from omni5o.reward import compute_accuracy_gate
+
+        gates = compute_accuracy_gate(
+            [
+                {"_omni5o_s_proc": 1.0},
+                {"_omni5o_s_proc": 0.0},
+                {"_omni5o_s_proc": 1.0},
+                {},
+            ]
+        )
+        self.assertAlmostEqual(0.9 * gates[0], 0.9)
+        self.assertAlmostEqual(0.9 * gates[1], 0.45)
+        self.assertAlmostEqual(0.0 * gates[2], 0.0)
+        self.assertAlmostEqual(gates[3], 1.0)
 
 
 if __name__ == "__main__":
