@@ -288,6 +288,7 @@ class OMNI5OGRPOTrainer(Trainer):
         self.omni5o_k_sink = int(arg("k_sink", 2))
         self.omni5o_speech_probe = bool(arg("speech_probe_enabled", True))
         self.omni5o_max_cap_tokens = int(arg("bottleneck_max_tokens", 40))
+        self.omni5o_audio_segments = int(arg("audio_segments", 3))
         self.adv_std_floor = float(arg("adv_std_floor", 0.05) or 0.0)
         self._rubric_store = rubric_store
 
@@ -404,7 +405,9 @@ class OMNI5OGRPOTrainer(Trainer):
 
         # Synchronized generation + Student Layer-L_mid bottleneck state extraction
         bottleneck_state = None
-        want_omni5o = self.omni5o_enabled and len(inputs) == 1 and len(audio_inputs) == 1 and not av
+        want_omni5o = self.omni5o_enabled and len(inputs) == 1 and (
+            len(audio_inputs) == 1 or len(image_inputs) >= 1 or len(video_inputs) == 1
+        )
         with unwrap_model_for_generation(model, self.accelerator, gather_deepspeed3_params=True) as unwrapped_model:
             prompt_completion_ids = unwrapped_model.generate(**gen_kwargs)
             if want_omni5o:
@@ -420,6 +423,7 @@ class OMNI5OGRPOTrainer(Trainer):
                         l_qk=self.omni5o_l_qk,
                         keep_frac=self.omni5o_keep_frac,
                         k_sink=self.omni5o_k_sink,
+                        audio_segments=self.omni5o_audio_segments,
                     )
                 finally:
                     if was_tr:
@@ -436,9 +440,12 @@ class OMNI5OGRPOTrainer(Trainer):
                         unwrapped_ref,
                         self.processing_class,
                         bottleneck_state,
-                        audio_inputs[0],
+                        audio_wav=audio_inputs[0] if audio_inputs else None,
                         speech_probe_enabled=self.omni5o_speech_probe,
                         max_new_tokens=self.omni5o_max_cap_tokens,
+                        image_inputs=image_inputs or None,
+                        video_inputs=video_inputs or None,
+                        audio_segments=self.omni5o_audio_segments,
                     )
             else:
                 with unwrap_model_for_generation(
@@ -451,9 +458,12 @@ class OMNI5OGRPOTrainer(Trainer):
                             unwrapped_model,
                             self.processing_class,
                             bottleneck_state,
-                            audio_inputs[0],
+                            audio_wav=audio_inputs[0] if audio_inputs else None,
                             speech_probe_enabled=self.omni5o_speech_probe,
                             max_new_tokens=self.omni5o_max_cap_tokens,
+                            image_inputs=image_inputs or None,
+                            video_inputs=video_inputs or None,
+                            audio_segments=self.omni5o_audio_segments,
                         )
                     finally:
                         if was_tr:

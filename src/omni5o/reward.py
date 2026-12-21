@@ -266,25 +266,31 @@ def omni5o_decoupled_reward(
                 val = s_proc
             rewards[global_i] = float(reward_weight) * val
 
-            log_records.append(
-                {
-                    "step": int(kw0.get("omni5o_step", 0)),
-                    "problem_id": str(kw0.get("problem_id", "")),
-                    "rubric_visit": judged["visit"],
-                    "judge_ok": judged["judge_ok"],
-                    "pred": preds[local_i],
-                    "gt": gt_ans,
-                    "correct": True if correct is None else bool(correct[local_i]),
-                    "s_proc": round(s_proc, 4),
-                    "s_fact": round(s_fact_list[local_i], 4) if s_fact_list is not None else None,
-                    "reward": round(rewards[global_i], 4),
-                    "think": _extract_think(comp_texts[local_i], 500),
-                    "z_all": intuition.get("z_all", ""),
-                    "z_focus": intuition.get("z_focus", ""),
-                    "z_speech": intuition.get("z_speech", ""),
-                    "note": notes[local_i],
-                }
-            )
+            rec = {
+                "step": int(kw0.get("omni5o_step", 0)),
+                "problem_id": str(kw0.get("problem_id", "")),
+                "rubric_visit": judged["visit"],
+                "judge_ok": judged["judge_ok"],
+                "pred": preds[local_i],
+                "gt": gt_ans,
+                "correct": True if correct is None else bool(correct[local_i]),
+                "s_proc": round(s_proc, 4),
+                "s_fact": round(s_fact_list[local_i], 4) if s_fact_list is not None else None,
+                "reward": round(rewards[global_i], 4),
+                "think": _extract_think(comp_texts[local_i], 500),
+                "z_all": intuition.get("z_all", ""),
+                "z_focus": intuition.get("z_focus", ""),
+                "z_speech": intuition.get("z_speech", ""),
+                "note": notes[local_i],
+            }
+            for opt_key in ("z_v", "z_v_focus", "z_a", "audio_timeline", "visual_timeline"):
+                if intuition.get(opt_key):
+                    rec[opt_key] = intuition[opt_key]
+            if "alpha_v" in intuition:
+                rec["alpha_v"] = intuition["alpha_v"]
+            if "alpha_a" in intuition:
+                rec["alpha_a"] = intuition["alpha_a"]
+            log_records.append(rec)
 
     workers = max(1, min(int(judge_workers), len(groups)))
     if workers == 1 or len(groups) == 1:

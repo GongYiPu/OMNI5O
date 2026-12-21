@@ -33,20 +33,24 @@ DEFAULT_GEMINI_MODEL = "gemini-3.1-pro-preview"
 
 INTUITION_READOUT_GUIDE = (
     "[How to Read Student Internal Perceptual Readouts]:\n"
-    "These are question-free self-captions decoded from the student's middle-layer (L_mid) audio hidden "
-    "states by a frozen reference model (on a muted carrier, without seeing the question or options):\n"
-    "- z_all (Full Audio): what the student actually perceived across the ENTIRE clip before reasoning. "
-    "Use it to spot missed sounds, acoustic hallucinations, or post-hoc prior fabrication.\n"
+    "These are question-free self-captions decoded from the student's middle-layer (L_mid) hidden "
+    "states by a frozen reference model (on blank/muted carriers, without seeing the question or options):\n"
+    "- z_all (Full Audio or Joint Fusion): what the student perceived across the full clip before reasoning. "
+    "Use it to spot missed cues, hallucinations, or post-hoc prior fabrication.\n"
+    "- Audio Timeline (Segmented H_A, when shown): time-windowed local audio perceptions with QK attention share "
+    "for each window, capturing temporal order and concurrent sounds.\n"
+    "- z_v / z_a (PID Unimodal Tracks, when shown for Omni inputs): visual-only (z_v, plus z_v_focus or per-frame "
+    "timeline) and audio-only (z_a) perceptions decoded independently so one modality cannot hijack the other.\n"
     "- z_focus (Top-35% Attended Focus): what the student perceived ONLY in the top-35% time frames "
     "highlighted by its question-to-audio cross-attention (the other 65% of frames are muted). "
     "Use it to check whether attention stayed on the decisive event or drifted onto irrelevant noise. "
     "(Because 65% of frames are muted, z_focus may omit continuous speech words or rhythm—do not penalize "
     "a sound solely for being absent from z_focus.)\n"
-    "- z_speech (On-Demand Speech Probe, when shown): spoken-content/tone readout triggered when z_all "
-    "mentions speech or vocals.\n"
+    "- z_speech (On-Demand Speech Probe, when shown): spoken-content/tone readout triggered when audio readouts "
+    "mention speech or vocals.\n"
     "These readouts are extra reference information for you, NOT grading criteria. They are very brief and may be "
-    "incomplete or wrong: a sound missing from a readout does not prove the student missed it, and when a readout "
-    "conflicts with the original audio, the original audio is right."
+    "incomplete or wrong: a sound or visual detail missing from a readout does not prove the student missed it, "
+    "and when a readout conflicts with the original media, the original media is right."
 )
 DEFAULT_GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 _THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
@@ -101,16 +105,58 @@ def _extract_answer(text: str) -> str:
 
 
 def _readout_block(intuition: Dict[str, Any]) -> str:
+    l_mid = intuition.get("l_mid", "?")
+    spans = intuition.get("kept_spans") or []
+    spans_str = ", ".join(f"[{s:.2f}s-{e:.2f}s]" for s, e in spans) if spans else "n/a"
+    aud_tl = intuition.get("audio_timeline") or []
+    vis_tl = intuition.get("visual_timeline") or []
     speech_line = (
         f"\n- L_mid On-Demand Speech Probe (z_speech): {intuition['z_speech']}"
         if intuition.get("z_speech")
         else ""
     )
-    spans = intuition.get("kept_spans") or []
-    spans_str = ", ".join(f"[{s:.2f}s-{e:.2f}s]" for s, e in spans) if spans else "n/a"
+
+    if intuition.get("z_v") or vis_tl:
+        lines = [f"[Student Internal L{l_mid} Spacetime PID Omni Readouts (Question-Free)]:"]
+        if "alpha_v" in intuition or "alpha_a" in intuition:
+            av = float(intuition.get("alpha_v", 0.0)) * 100.0
+            aa = float(intuition.get("alpha_a", 0.0)) * 100.0
+            lines.append(f"- QK Modality Share: visual={av:.0f}%, audio={aa:.0f}%")
+        if intuition.get("z_v"):
+            lines.append(f"- Visual Perception (z_v): {intuition['z_v']}")
+        if vis_tl:
+            lines.append("- Visual Frame Timeline:")
+            for f in vis_tl:
+                lines.append(f"  * F{f.get('frame', '?')} (QK {float(f.get('qk', 0.0))*100:.0f}%): {f.get('text', '')}")
+        elif intuition.get("z_v_focus"):
+            lines.append(f"- Visual Top-35% Focus (z_v_focus): {intuition['z_v_focus']}")
+        if intuition.get("z_a"):
+            lines.append(f"- Audio Perception (z_a): {intuition['z_a']}")
+        if aud_tl:
+            lines.append("- Audio Timeline (Segmented H_A):")
+            for seg in aud_tl:
+                lines.append(
+                    f"  * [{float(seg.get('start', 0.0)):.2f}s-{float(seg.get('end', 0.0)):.2f}s] "
+                    f"(QK {float(seg.get('qk', 0.0))*100:.0f}%): {seg.get('text', '')}"
+                )
+        if intuition.get("z_focus"):
+            lines.append(f"- Attended Top-35% Focus (z_focus, spans {spans_str}): {intuition['z_focus']}")
+        if intuition.get("z_all"):
+            lines.append(f"- Joint Fusion (z_all): {intuition['z_all']}")
+        return "\n".join(lines) + speech_line
+
+    seg_lines = ""
+    if aud_tl:
+        items = "\n".join(
+            f"  * [{float(seg.get('start', 0.0)):.2f}s-{float(seg.get('end', 0.0)):.2f}s] "
+            f"(QK {float(seg.get('qk', 0.0))*100:.0f}%): {seg.get('text', '')}"
+            for seg in aud_tl
+        )
+        seg_lines = f"\n- Audio Timeline (Segmented H_A):\n{items}"
     return (
-        f"[Student Internal L{intuition.get('l_mid', '?')} Audio-Bottleneck Readouts (Question-Free)]:\n"
-        f"- Full Audio Perception (z_all): {intuition.get('z_all', '')}\n"
+        f"[Student Internal L{l_mid} Audio-Bottleneck Readouts (Question-Free)]:\n"
+        f"- Full Audio Perception (z_all): {intuition.get('z_all', '')}"
+        f"{seg_lines}\n"
         f"- Attended Top-35% Focus (z_focus, spans {spans_str}): {intuition.get('z_focus', '')}"
         f"{speech_line}"
     )
@@ -385,7 +431,7 @@ class GeminiJudgeClient:
             "- grade the reasoning, not the final answer: never name or hint at the correct option. A correct answer "
             "can be a lucky guess, and a wrong answer can still be well grounded.\n"
             "Return an empty list only if you cannot find such a criterion.\n"
-            "Use the L_mid readouts ONLY to diagnose why an answer failed; do NOT mention z_all, z_focus, z_speech, or "
+            "Use the L_mid readouts ONLY to diagnose why an answer failed; do NOT mention z_all, z_focus, z_speech, z_v, z_a, or "
             "any L_mid readout in a criterion.\n\n"
             f"{INTUITION_READOUT_GUIDE}\n\n"
             f"[Question]: {question}\n"

@@ -1,13 +1,13 @@
-"""OMNI5O Mid-Layer Audio-Bottleneck Self-Captioning & QK Focus Extraction.
+"""OMNI5O Mid-Layer Spacetime PID Readouts & QK Focus Extraction (Paradigm I).
 
-Empirically verified architecture (see OMNI5O README):
+Empirically verified architecture (`arm_p1_struct` — pure structured text, no PNG):
   1. Resolve middle perception layer L_mid (~N/3: L9 for 28L 7B, L12 for 36L 3B)
      and QK attention layers L_qk (~[0.25N, 0.33N, 0.67N]: [7,9,19] for 7B).
-  2. Extract H_A^(L_mid) and QK cross-attention temporal focus mask S_rho
-     (top-35%, k_sink=2) in one early-stopped Student prompt forward.
-  3. Decode z_all (P0 full frames), z_focus (P0 top-35% frames), and conditionally
-     z_speech (on-demand Speech Probe iff z_all mentions speech/vocals) via the
-     frozen reference model f_phi on a question-free muted-waveform carrier.
+  2. Extract H_A^(L_mid), optional H_V^(L_mid), QK modality shares (alpha_v, alpha_a),
+     and temporal/spatial focus indices in one early-stopped Student prompt forward.
+  3. Decode PID-decoupled unimodal readouts (z_v / z_a), segmented audio event timeline
+     (3x windows), visual focus or per-frame timeline, joint readout (z_all), and
+     conditional speech probe (z_speech) on frozen `ref_model` over blank/muted carriers.
 """
 from __future__ import annotations
 
@@ -19,6 +19,11 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from omni5o.evidence import QKRecorder, StopForward, audio_token_counts, build_token_meta, question_positions
 
 NEUTRAL_AUDIO_PROMPT_P0 = "Describe the exact sounds, music, or speech heard in 8 to 20 words."
+SEGMENT_AUDIO_PROMPT = (
+    "Describe ONLY the exact sounds, music, or speech heard in this short clip in 6 to 14 words."
+)
+VISUAL_ONLY_PROMPT = "Describe ONLY what is visually shown in 8 to 16 words."
+JOINT_OMNI_PROMPT = "Describe both what you see and what you hear in 15 to 25 concise words."
 SPEECH_AUDIO_PROMPT = (
     "If speech is present, transcribe key spoken words or phrases and describe "
     "each speaker's tone and emotion in 15 to 25 words."
@@ -171,6 +176,95 @@ def merge_kept_spans(spans: Sequence[Tuple[float, float]], top_idx: Sequence[int
     return merged
 
 
+def split_audio_windows(
+    spans: Sequence[Tuple[float, float]],
+    w_norm: Sequence[float],
+    n_segments: int = 3,
+) -> List[Dict[str, Any]]:
+    """Partition audio token spans into contiguous temporal windows with QK share."""
+    total = len(spans)
+    if total == 0:
+        return []
+    n = 1 if (int(n_segments) <= 1 or total < 12) else min(int(n_segments), total)
+    windows: List[Dict[str, Any]] = []
+    for wi in range(n):
+        s = (wi * total) // n
+        e = ((wi + 1) * total) // n
+        if e <= s:
+            continue
+        qk_share = float(sum(w_norm[s:e])) if len(w_norm) >= e else 0.0
+        windows.append(
+            {
+                "start_idx": s,
+                "end_idx": e,
+                "start": round(float(spans[s][0]), 2),
+                "end": round(float(spans[e - 1][1]), 2),
+                "qk": round(qk_share, 4),
+            }
+        )
+    return windows
+
+
+def compute_modality_shares(
+    qk_by_layer: Sequence[Tuple[Any, Any]],
+    v_pos: Sequence[int],
+    a_pos: Sequence[int],
+    r_pos: Sequence[int],
+) -> Tuple[float, float]:
+    """Compute average QK attention share (alpha_v, alpha_a) from queries `r_pos` onto [V, A]."""
+    nv, na = len(v_pos), len(a_pos)
+    if nv == 0 and na == 0:
+        return (0.0, 0.0)
+    if nv == 0:
+        return (0.0, 1.0)
+    if na == 0:
+        return (1.0, 0.0)
+    if not qk_by_layer or not r_pos:
+        return (0.5, 0.5)
+
+    mp = list(v_pos) + list(a_pos)
+    first_q = qk_by_layer[0][0]
+    if hasattr(first_q, "detach"):
+        import torch
+
+        mp_t = torch.as_tensor(mp, dtype=torch.long, device=first_q.device)
+        rp_t = torch.as_tensor(list(r_pos), dtype=torch.long, device=first_q.device)
+        av_sum = 0.0
+        for q, k in qk_by_layer:
+            h_q, _, d = q.shape
+            h_kv = k.shape[0]
+            rep = max(1, h_q // h_kv)
+            kv_idx = [h // rep for h in range(h_q)]
+            k_rep = k[kv_idx].float()
+            scores = (q[:, rp_t, :].float() @ k_rep[:, mp_t, :].transpose(-1, -2)) / math.sqrt(d)
+            probs = torch.softmax(scores, dim=-1).mean(dim=(0, 1))
+            av_sum += float(probs[:nv].sum().item())
+        alpha_v = av_sum / float(len(qk_by_layer))
+    else:
+        av_sum = 0.0
+        denom = float(len(qk_by_layer))
+        for q, k in qk_by_layer:
+            h_q = len(q)
+            h_kv = len(k)
+            rep = max(1, h_q // h_kv)
+            d = len(q[0][0])
+            scale = 1.0 / math.sqrt(d)
+            n_r = len(r_pos)
+            layer_v = 0.0
+            for h in range(h_q):
+                kh = k[h // rep]
+                qh = q[h]
+                for rp in r_pos:
+                    qr = qh[rp]
+                    logits = [sum(qr[c] * kh[m][c] for c in range(d)) * scale for m in mp]
+                    probs = _softmax_1d(logits)
+                    layer_v += sum(probs[:nv]) / float(h_q * n_r)
+            av_sum += layer_v / denom
+        alpha_v = av_sum
+    alpha_v = max(0.0, min(1.0, alpha_v))
+    return (round(alpha_v, 4), round(max(0.0, 1.0 - alpha_v), 4))
+
+
 def register_prefill_bottleneck_hook(layer_module, tgt_indices: Sequence[int], src_hidden):
     """Patch `tgt_indices` on layer input ONLY during prefill (seq_len > 1).
 
@@ -219,28 +313,48 @@ def _decoder_layers(model):
     raise AttributeError(f"Cannot locate decoder layers on {type(model).__name__}")
 
 
-def decode_audio_bottleneck(
+def decode_multimodal_bottleneck(
     ref_model,
     processor,
-    muted_wav,
     prompt_text: str,
     l_mid: int,
-    h_aud_mid,
-    top_idx: Optional[Sequence[int]] = None,
+    muted_wav=None,
+    blank_images: Optional[Sequence[Any]] = None,
+    h_vis_mid=None,
+    h_aud_mid=None,
+    v_idx: Optional[Sequence[int]] = None,
+    a_idx: Optional[Sequence[int]] = None,
     max_new_tokens: int = 40,
 ) -> str:
-    """Decode Student Layer-L_mid audio hidden states via frozen ref_model on a muted carrier."""
+    """Decode Student Layer-L_mid visual/audio states via frozen ref_model on blank/muted carriers."""
     import torch
 
+    if h_vis_mid is None and h_aud_mid is None:
+        return ""
+
     tok = processor.tokenizer
+    content: List[Dict[str, Any]] = []
+    imgs = list(blank_images) if blank_images else []
+    if imgs:
+        content.extend({"type": "image"} for _ in imgs)
+    if muted_wav is not None:
+        content.append({"type": "audio", "audio": "__muted__"})
+    content.append({"type": "text", "text": prompt_text})
+
     conv = [
-        {"role": "system", "content": [{"type": "text", "text": "You are an objective audio describer."}]},
-        {"role": "user", "content": [{"type": "audio", "audio": "__muted__"}, {"type": "text", "text": prompt_text}]},
+        {"role": "system", "content": [{"type": "text", "text": "You are an objective multimodal describer."}]},
+        {"role": "user", "content": content},
     ]
     text = processor.apply_chat_template(conv, add_generation_prompt=True, tokenize=False)
     text = text[0] if isinstance(text, list) else text
     kw_name = _audio_kwarg_name(processor)
-    batch = processor(text=[text], return_tensors="pt", padding=True, **{kw_name: [muted_wav]})
+    proc_kw: Dict[str, Any] = {"text": [text], "return_tensors": "pt", "padding": True}
+    if imgs:
+        proc_kw["images"] = imgs
+    if muted_wav is not None:
+        proc_kw[kw_name] = [muted_wav]
+    batch = processor(**proc_kw)
+
     device = next(ref_model.parameters()).device
     dtype = next(ref_model.parameters()).dtype
     inputs = {
@@ -251,21 +365,39 @@ def decode_audio_bottleneck(
 
     cfg = ref_model.config
     audio_tid = getattr(cfg, "audio_token_index", None)
+    img_tid = getattr(cfg, "image_token_index", None)
+    vid_tid = getattr(cfg, "video_token_index", None)
     prompt_ids = inputs["input_ids"][0].tolist()
     n_prompt = len(prompt_ids)
-    m_pos_tgt = [i for i, t in enumerate(prompt_ids) if t == audio_tid]
-    if len(m_pos_tgt) != h_aud_mid.shape[0]:
-        raise RuntimeError(
-            f"Carrier audio token count {len(m_pos_tgt)} != student audio count {h_aud_mid.shape[0]}"
-        )
 
-    if top_idx is not None and len(top_idx) > 0:
-        tgt_sel = [m_pos_tgt[int(j)] for j in top_idx]
-        src_sel = h_aud_mid[torch.as_tensor(list(top_idx), dtype=torch.long)]
-    else:
-        tgt_sel = m_pos_tgt
-        src_sel = h_aud_mid
+    tgt_sel: List[int] = []
+    src_parts: List[Any] = []
+    if h_vis_mid is not None:
+        v_pos_tgt = [i for i, t in enumerate(prompt_ids) if t in (img_tid, vid_tid) and t is not None]
+        if len(v_pos_tgt) != h_vis_mid.shape[0]:
+            raise RuntimeError(
+                f"Carrier visual token count {len(v_pos_tgt)} != student visual count {h_vis_mid.shape[0]}"
+            )
+        if v_idx is not None and len(v_idx) > 0:
+            tgt_sel.extend(v_pos_tgt[int(j)] for j in v_idx)
+            src_parts.append(h_vis_mid[torch.as_tensor(list(v_idx), dtype=torch.long)])
+        else:
+            tgt_sel.extend(v_pos_tgt)
+            src_parts.append(h_vis_mid)
+    if h_aud_mid is not None:
+        a_pos_tgt = [i for i, t in enumerate(prompt_ids) if t == audio_tid]
+        if len(a_pos_tgt) != h_aud_mid.shape[0]:
+            raise RuntimeError(
+                f"Carrier audio token count {len(a_pos_tgt)} != student audio count {h_aud_mid.shape[0]}"
+            )
+        if a_idx is not None and len(a_idx) > 0:
+            tgt_sel.extend(a_pos_tgt[int(j)] for j in a_idx)
+            src_parts.append(h_aud_mid[torch.as_tensor(list(a_idx), dtype=torch.long)])
+        else:
+            tgt_sel.extend(a_pos_tgt)
+            src_parts.append(h_aud_mid)
 
+    src_sel = torch.cat(src_parts, dim=0) if len(src_parts) > 1 else src_parts[0]
     suppress = [
         int(getattr(cfg, attr))
         for attr in ("audio_token_index", "image_token_index", "video_token_index")
@@ -293,6 +425,54 @@ def decode_audio_bottleneck(
     return tok.decode(gen[:stop], skip_special_tokens=True).strip().replace("\n", " ")
 
 
+def decode_audio_bottleneck(
+    ref_model,
+    processor,
+    muted_wav,
+    prompt_text: str,
+    l_mid: int,
+    h_aud_mid,
+    top_idx: Optional[Sequence[int]] = None,
+    max_new_tokens: int = 40,
+) -> str:
+    """Decode Student Layer-L_mid audio hidden states via frozen ref_model on a muted carrier."""
+    return decode_multimodal_bottleneck(
+        ref_model,
+        processor,
+        prompt_text=prompt_text,
+        l_mid=l_mid,
+        muted_wav=muted_wav,
+        blank_images=None,
+        h_vis_mid=None,
+        h_aud_mid=h_aud_mid,
+        a_idx=top_idx,
+        max_new_tokens=max_new_tokens,
+    )
+
+
+def _compute_frame_slices(grid_thw, n_v_tok: int, w_v: Sequence[float]) -> List[Tuple[int, int, float]]:
+    if n_v_tok <= 0:
+        return []
+    slices: List[Tuple[int, int, float]] = []
+    if grid_thw is not None:
+        try:
+            rows = grid_thw.tolist() if hasattr(grid_thw, "tolist") else list(grid_thw)
+            cursor = 0
+            for g in rows:
+                t, h, w = int(g[0]), int(g[1]), int(g[2])
+                per_frame = max(1, (h // 2) * (w // 2))
+                for _ in range(max(1, t)):
+                    end = cursor + per_frame
+                    qk_f = float(sum(w_v[cursor:end])) if len(w_v) >= end else 0.0
+                    slices.append((cursor, end, round(qk_f, 4)))
+                    cursor = end
+            if cursor == n_v_tok and slices:
+                return slices
+        except Exception:
+            pass
+    return [(0, n_v_tok, 1.0)]
+
+
 def extract_student_bottleneck_inputs(
     student_model,
     processor,
@@ -302,8 +482,9 @@ def extract_student_bottleneck_inputs(
     l_qk: Optional[Sequence[int]] = None,
     keep_frac: float = 0.35,
     k_sink: int = 2,
+    audio_segments: int = 3,
 ) -> Dict[str, Any]:
-    """Extract Student Layer-L_mid audio hidden states and temporal focus indices.
+    """Extract Student Layer-L_mid visual/audio hidden states, modality shares, and focus indices.
 
     Designed to run inside `unwrap_model_for_generation(model, ...)` BEFORE
     unwrapping `ref_model`, so ZeRO-3 never gathers two models at once.
@@ -322,11 +503,23 @@ def extract_student_bottleneck_inputs(
         for k, attr in (("image", "image_token_index"), ("video", "video_token_index"), ("audio", "audio_token_index"))
         if getattr(cfg, attr, None) is not None
     }
-    audio_tid = token_ids["audio"]
-    m_pos = [i for i, t in enumerate(prompt_ids) if t == audio_tid]
+    audio_tid = token_ids.get("audio")
+    img_tid = token_ids.get("image")
+    vid_tid = token_ids.get("video")
+    a_pos = [i for i, t in enumerate(prompt_ids) if audio_tid is not None and t == audio_tid]
+    img_pos = [i for i, t in enumerate(prompt_ids) if img_tid is not None and t == img_tid]
+    vid_pos = [i for i, t in enumerate(prompt_ids) if vid_tid is not None and t == vid_tid]
+    if vid_pos and not img_pos:
+        v_pos, visual_kind = vid_pos, "video"
+    elif img_pos:
+        v_pos, visual_kind = img_pos, "image"
+    else:
+        v_pos, visual_kind = [], None
+    all_m_pos = sorted(a_pos + v_pos)
+
     im_end = tok.convert_tokens_to_ids("<|im_end|>")
     q_ids = tok(question or "", add_special_tokens=False)["input_ids"]
-    q_pos = question_positions(prompt_ids, q_ids, m_pos, im_end) if q_ids else []
+    q_pos = question_positions(prompt_ids, q_ids, all_m_pos, im_end) if q_ids else []
     p_end = n_prompt - 1
     r_pos = list(q_pos) + ([p_end] if p_end not in q_pos else [])
 
@@ -342,48 +535,103 @@ def extract_student_bottleneck_inputs(
             except StopForward:
                 pass
 
-    if not m_pos:
+    if not a_pos and not v_pos:
         return dict(
-            h_aud_mid=None, top_idx=[],
-            l_mid=mid_layer, l_qk=qk_layers, kept_spans=[],
+            h_aud_mid=None, top_idx=[], kept_spans=[], audio_windows=[],
+            h_vis_mid=None, top_v_idx=[], visual_kind=None, frame_slices=[],
+            alpha_v=0.0, alpha_a=0.0, l_mid=mid_layer, l_qk=qk_layers,
         )
 
-    h_aud_mid = rec.hidden[mid_layer][m_pos].detach().float().cpu()
     qk_list = [rec.qk[l] for l in qk_layers]
-    _, top_idx = compute_temporal_focus_mask(qk_list, m_pos, r_pos, keep_frac=keep_frac, k_sink=k_sink)
+    alpha_v, alpha_a = compute_modality_shares(qk_list, v_pos, a_pos, r_pos)
 
-    fam = fwd_inputs.get("feature_attention_mask")
-    metas = build_token_meta(
-        prompt_ids,
-        token_ids,
-        audio_token_counts=audio_token_counts(fam.sum(-1).tolist()) if fam is not None else (),
-    )
-    spans = [(float(m.start or 0.0), float(m.end or 0.0)) for m in metas]
-    kept_spans = merge_kept_spans(spans, top_idx)
+    h_aud_mid = None
+    top_idx: List[int] = []
+    kept_spans: List[Tuple[float, float]] = []
+    audio_windows: List[Dict[str, Any]] = []
+    if a_pos:
+        h_aud_mid = rec.hidden[mid_layer][a_pos].detach().float().cpu()
+        w_a, top_idx = compute_temporal_focus_mask(qk_list, a_pos, r_pos, keep_frac=keep_frac, k_sink=k_sink)
+        fam = fwd_inputs.get("feature_attention_mask")
+        aud_only_ids = [prompt_ids[i] for i in a_pos]
+        metas = build_token_meta(
+            aud_only_ids,
+            {"audio": audio_tid},
+            audio_token_counts=audio_token_counts(fam.sum(-1).tolist()) if fam is not None else (),
+        )
+        spans = [(float(m.start or 0.0), float(m.end or 0.0)) for m in metas]
+        kept_spans = merge_kept_spans(spans, top_idx)
+        audio_windows = split_audio_windows(spans, w_a, n_segments=audio_segments)
+
+    h_vis_mid = None
+    top_v_idx: List[int] = []
+    frame_slices: List[Tuple[int, int, float]] = []
+    if v_pos:
+        h_vis_mid = rec.hidden[mid_layer][v_pos].detach().float().cpu()
+        w_v, top_v_idx = compute_temporal_focus_mask(qk_list, v_pos, r_pos, keep_frac=keep_frac, k_sink=0)
+        grid_key = "video_grid_thw" if visual_kind == "video" else "image_grid_thw"
+        frame_slices = _compute_frame_slices(fwd_inputs.get(grid_key), len(v_pos), w_v)
+
     return dict(
         h_aud_mid=h_aud_mid,
         top_idx=top_idx,
+        kept_spans=kept_spans,
+        audio_windows=audio_windows,
+        h_vis_mid=h_vis_mid,
+        top_v_idx=top_v_idx,
+        visual_kind=visual_kind,
+        frame_slices=frame_slices,
+        alpha_v=alpha_v,
+        alpha_a=alpha_a,
         l_mid=mid_layer,
         l_qk=qk_layers,
-        kept_spans=kept_spans,
     )
+
+
+def _make_blank_images(image_inputs: Optional[Sequence[Any]], video_inputs: Optional[Sequence[Any]], n_needed: int) -> List[Any]:
+    from PIL import Image
+
+    sizes: List[Tuple[int, int]] = []
+    if image_inputs:
+        for im in image_inputs:
+            if hasattr(im, "size"):
+                sizes.append((int(im.size[0]), int(im.size[1])))
+    elif video_inputs:
+        v0 = video_inputs[0]
+        if hasattr(v0, "shape") and len(v0.shape) >= 4:
+            # Typical tensor shape [T, C, H, W] or [T, H, W, C]
+            t = int(v0.shape[0])
+            if v0.shape[1] in (1, 3, 4):
+                h, w = int(v0.shape[2]), int(v0.shape[3])
+            else:
+                h, w = int(v0.shape[1]), int(v0.shape[2])
+            sizes = [(w, h)] * max(1, t)
+    if not sizes:
+        sizes = [(224, 224)] * max(1, n_needed)
+    return [Image.new("RGB", sz, (0, 0, 0)) for sz in sizes]
 
 
 def decode_intuition_from_bottleneck(
     decoder_model,
     processor,
     bottleneck_state: Dict[str, Any],
-    audio_wav,
+    audio_wav=None,
     speech_probe_enabled: bool = True,
     max_new_tokens: int = 40,
+    image_inputs: Optional[Sequence[Any]] = None,
+    video_inputs: Optional[Sequence[Any]] = None,
+    audio_segments: int = 3,
 ) -> Dict[str, Any]:
-    """Decode z_all, z_focus, and conditional z_speech on frozen `decoder_model` (`ref_model`)."""
+    """Decode Paradigm I structured spacetime PID readouts (`arm_p1_struct`) on frozen `decoder_model`."""
     import numpy as np
 
     h_aud_mid = bottleneck_state.get("h_aud_mid")
-    if h_aud_mid is None:
+    h_vis_mid = bottleneck_state.get("h_vis_mid")
+    if h_aud_mid is None and h_vis_mid is None:
         return dict(
-            z_all="", z_focus="", z_speech="", speech_triggered=False,
+            z_all="", z_focus="", z_speech="", z_v="", z_v_focus="", z_a="",
+            audio_timeline=[], visual_timeline=[],
+            alpha_v=0.0, alpha_a=0.0, speech_triggered=False,
             l_mid=bottleneck_state.get("l_mid", 0),
             l_qk=bottleneck_state.get("l_qk", []),
             kept_spans=[],
@@ -391,30 +639,132 @@ def decode_intuition_from_bottleneck(
 
     mid_layer = int(bottleneck_state["l_mid"])
     top_idx = bottleneck_state.get("top_idx") or None
-    muted_wav = np.zeros_like(np.asarray(audio_wav, dtype=np.float32))
-    z_all = decode_audio_bottleneck(
-        decoder_model, processor, muted_wav, NEUTRAL_AUDIO_PROMPT_P0,
-        mid_layer, h_aud_mid, top_idx=None, max_new_tokens=max_new_tokens,
+    top_v_idx = bottleneck_state.get("top_v_idx") or None
+    audio_windows = bottleneck_state.get("audio_windows") or []
+    frame_slices = bottleneck_state.get("frame_slices") or []
+    alpha_v = float(bottleneck_state.get("alpha_v", 0.0))
+    alpha_a = float(bottleneck_state.get("alpha_a", 1.0 if h_aud_mid is not None else 0.0))
+
+    muted_wav = (
+        np.zeros_like(np.asarray(audio_wav, dtype=np.float32))
+        if (audio_wav is not None and h_aud_mid is not None)
+        else None
     )
-    z_focus = decode_audio_bottleneck(
-        decoder_model, processor, muted_wav, NEUTRAL_AUDIO_PROMPT_P0,
-        mid_layer, h_aud_mid, top_idx=top_idx, max_new_tokens=max_new_tokens,
+    blank_imgs = (
+        _make_blank_images(image_inputs, video_inputs, max(1, len(frame_slices)))
+        if h_vis_mid is not None
+        else []
     )
-    speech_trig = bool(speech_probe_enabled and should_trigger_speech_probe(z_all))
-    z_speech = ""
+
+    def _decode_audio_timeline(imgs_for_carrier: Optional[Sequence[Any]] = None) -> List[Dict[str, Any]]:
+        if h_aud_mid is None or muted_wav is None or int(audio_segments) <= 1 or len(audio_windows) <= 1:
+            return []
+        seg_out: List[Dict[str, Any]] = []
+        for w in audio_windows:
+            a_slice = list(range(int(w["start_idx"]), int(w["end_idx"])))
+            seg_txt = decode_multimodal_bottleneck(
+                decoder_model, processor, SEGMENT_AUDIO_PROMPT, mid_layer,
+                muted_wav=muted_wav, blank_images=imgs_for_carrier,
+                h_vis_mid=None, h_aud_mid=h_aud_mid, a_idx=a_slice,
+                max_new_tokens=min(22, max_new_tokens),
+            )
+            seg_out.append({"start": w["start"], "end": w["end"], "qk": w["qk"], "text": seg_txt})
+        return seg_out
+
+    z_v, z_v_focus, z_a, z_all, z_focus, z_speech = "", "", "", "", "", ""
+    audio_timeline: List[Dict[str, Any]] = []
+    visual_timeline: List[Dict[str, Any]] = []
+
+    if h_vis_mid is not None and blank_imgs:
+        try:
+            z_v = decode_multimodal_bottleneck(
+                decoder_model, processor, VISUAL_ONLY_PROMPT, mid_layer,
+                muted_wav=muted_wav, blank_images=blank_imgs,
+                h_vis_mid=h_vis_mid, h_aud_mid=None, max_new_tokens=min(28, max_new_tokens),
+            )
+            if len(frame_slices) > 1 and len(blank_imgs) == len(frame_slices):
+                for fi, (s, e, qk_f) in enumerate(frame_slices):
+                    fr_txt = decode_multimodal_bottleneck(
+                        decoder_model, processor, VISUAL_ONLY_PROMPT, mid_layer,
+                        muted_wav=muted_wav, blank_images=[blank_imgs[fi]],
+                        h_vis_mid=h_vis_mid[s:e], h_aud_mid=None, max_new_tokens=min(20, max_new_tokens),
+                    )
+                    visual_timeline.append({"frame": fi + 1, "qk": qk_f, "text": fr_txt})
+            else:
+                z_v_focus = decode_multimodal_bottleneck(
+                    decoder_model, processor, VISUAL_ONLY_PROMPT, mid_layer,
+                    muted_wav=muted_wav, blank_images=blank_imgs,
+                    h_vis_mid=h_vis_mid, h_aud_mid=None, v_idx=top_v_idx,
+                    max_new_tokens=min(28, max_new_tokens),
+                )
+        except RuntimeError:
+            # Exotic video grid shapes degrade gracefully to audio-only readouts.
+            z_v, z_v_focus, visual_timeline = "", "", []
+
+    has_visual = bool(z_v or visual_timeline)
+    if has_visual and h_aud_mid is not None and muted_wav is not None:
+        z_a = decode_multimodal_bottleneck(
+            decoder_model, processor, NEUTRAL_AUDIO_PROMPT_P0, mid_layer,
+            muted_wav=muted_wav, blank_images=blank_imgs,
+            h_vis_mid=None, h_aud_mid=h_aud_mid, max_new_tokens=max_new_tokens,
+        )
+        z_focus = decode_multimodal_bottleneck(
+            decoder_model, processor, NEUTRAL_AUDIO_PROMPT_P0, mid_layer,
+            muted_wav=muted_wav, blank_images=blank_imgs,
+            h_vis_mid=None, h_aud_mid=h_aud_mid, a_idx=top_idx, max_new_tokens=max_new_tokens,
+        )
+        audio_timeline = _decode_audio_timeline(imgs_for_carrier=blank_imgs)
+        try:
+            z_all = decode_multimodal_bottleneck(
+                decoder_model, processor, JOINT_OMNI_PROMPT, mid_layer,
+                muted_wav=muted_wav, blank_images=blank_imgs,
+                h_vis_mid=h_vis_mid, h_aud_mid=h_aud_mid, max_new_tokens=max_new_tokens,
+            )
+        except RuntimeError:
+            z_all = z_a
+    elif h_aud_mid is not None and muted_wav is not None:
+        z_all = decode_audio_bottleneck(
+            decoder_model, processor, muted_wav, NEUTRAL_AUDIO_PROMPT_P0,
+            mid_layer, h_aud_mid, top_idx=None, max_new_tokens=max_new_tokens,
+        )
+        z_focus = decode_audio_bottleneck(
+            decoder_model, processor, muted_wav, NEUTRAL_AUDIO_PROMPT_P0,
+            mid_layer, h_aud_mid, top_idx=top_idx, max_new_tokens=max_new_tokens,
+        )
+        z_a = z_all
+        audio_timeline = _decode_audio_timeline(imgs_for_carrier=None)
+    elif has_visual:
+        z_all = z_v
+        z_focus = z_v_focus or z_v
+
+    speech_src = z_a or z_all
+    speech_trig = bool(
+        h_aud_mid is not None
+        and muted_wav is not None
+        and speech_probe_enabled
+        and (should_trigger_speech_probe(speech_src) or any(should_trigger_speech_probe(s["text"]) for s in audio_timeline))
+    )
     if speech_trig:
-        z_speech = decode_audio_bottleneck(
-            decoder_model, processor, muted_wav, SPEECH_AUDIO_PROMPT,
-            mid_layer, h_aud_mid, top_idx=None, max_new_tokens=max_new_tokens + 10,
+        z_speech = decode_multimodal_bottleneck(
+            decoder_model, processor, SPEECH_AUDIO_PROMPT, mid_layer,
+            muted_wav=muted_wav, blank_images=blank_imgs if has_visual else None,
+            h_vis_mid=None, h_aud_mid=h_aud_mid, max_new_tokens=max_new_tokens + 10,
         )
     return dict(
         z_all=z_all,
         z_focus=z_focus,
         z_speech=z_speech,
+        z_v=z_v,
+        z_v_focus=z_v_focus,
+        z_a=z_a,
+        audio_timeline=audio_timeline,
+        visual_timeline=visual_timeline,
+        alpha_v=alpha_v,
+        alpha_a=alpha_a,
         speech_triggered=speech_trig,
         l_mid=mid_layer,
         l_qk=bottleneck_state["l_qk"],
-        kept_spans=bottleneck_state["kept_spans"],
+        kept_spans=bottleneck_state.get("kept_spans", []),
     )
 
 

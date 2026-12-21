@@ -127,6 +127,9 @@ class TestQuestionRubrics(unittest.TestCase):
             {"title": "No criterion"},
             rubric("Reasoning Focus on Decisive Evidence"),  # title already used by a seed
             rubric("Focus", "Agrees with z_focus."),  # a readout is not a rubric
+            rubric("VisCheck", "Matches z_v perception."),
+            rubric("AudCheck", "Matches z_a perception."),
+            rubric("Timeline", "Matches audio_timeline event."),
             rubric("Pitch", weight=25),
             rubric("Pitch", "Same title again."),
             rubric("Rhythm", weight="high"),

@@ -76,6 +76,64 @@ class TestGeminiJudge(unittest.TestCase):
         proc_p2 = client.build_process_prompt("What words?", ["<think>door</think><answer>B</answer>"], intuition, SEED_RUBRICS)
         self.assertIn("Speaker says open the door", proc_p2)
 
+    def test_spacetime_pid_readout_rendering(self):
+        client = GeminiJudgeClient(api_keys=["k1"])
+        # Audio-only segmented timeline
+        aud_int = {
+            "l_mid": 9,
+            "z_all": "A car engine starts and idles",
+            "z_focus": "An engine revving",
+            "kept_spans": [(1.0, 2.5)],
+            "audio_timeline": [
+                {"start": 0.0, "end": 2.0, "qk": 0.25, "text": "Engine starting"},
+                {"start": 2.0, "end": 4.0, "qk": 0.45, "text": "Engine revving"},
+            ],
+        }
+        p_aud = client.build_process_prompt("What sound?", ["<think>car</think><answer>A</answer>"], aud_int, SEED_RUBRICS)
+        self.assertIn("Audio Timeline (Segmented H_A):", p_aud)
+        self.assertIn("[0.00s-2.00s] (QK 25%): Engine starting", p_aud)
+        self.assertIn("[2.00s-4.00s] (QK 45%): Engine revving", p_aud)
+
+        # Omni PID decoupled (visual + audio + joint + timelines)
+        omni_int = {
+            "l_mid": 9,
+            "alpha_v": 0.36,
+            "alpha_a": 0.64,
+            "z_v": "A green state on a map",
+            "z_v_focus": "Central highlighted state",
+            "z_a": "A subway train passing",
+            "z_all": "A train on a railroad track",
+            "z_focus": "Train horn blowing",
+            "kept_spans": [(2.0, 4.0)],
+            "audio_timeline": [
+                {"start": 0.0, "end": 2.0, "qk": 0.3, "text": "Low rumble"},
+                {"start": 2.0, "end": 4.0, "qk": 0.7, "text": "Train passing"},
+            ],
+        }
+        p_omni = client.build_process_prompt("What happens?", ["<think>map and train</think><answer>A</answer>"], omni_int, SEED_RUBRICS)
+        self.assertIn("Spacetime PID Omni Readouts", p_omni)
+        self.assertIn("visual=36%, audio=64%", p_omni)
+        self.assertIn("Visual Perception (z_v): A green state on a map", p_omni)
+        self.assertIn("Visual Top-35% Focus (z_v_focus): Central highlighted state", p_omni)
+        self.assertIn("Audio Perception (z_a): A subway train passing", p_omni)
+        self.assertIn("Joint Fusion (z_all): A train on a railroad track", p_omni)
+        self.assertIn("do NOT mention z_all, z_focus, z_speech, z_v, z_a", client.build_rubric_proposal_prompt("Q?", "A", ["<think>x</think><answer>A</answer>"], [True], omni_int, SEED_RUBRICS))
+        rubric_block = p_omni.split("[Active Dynamic Rubrics]:")[1].split("[Candidate Rollouts]:")[0]
+        self.assertNotRegex(rubric_block, r"z_v|z_a|z_all|z_focus|audio_timeline")
+
+        # Multi-frame video timeline replaces z_v_focus
+        omni_vid = {
+            **omni_int,
+            "visual_timeline": [
+                {"frame": 1, "qk": 0.4, "text": "Dog eating"},
+                {"frame": 2, "qk": 0.6, "text": "Dog barking"},
+            ],
+        }
+        p_vid = client.build_process_prompt("What happens?", ["<think>dog</think><answer>A</answer>"], omni_vid, SEED_RUBRICS)
+        self.assertIn("Visual Frame Timeline:", p_vid)
+        self.assertIn("F1 (QK 40%): Dog eating", p_vid)
+        self.assertIn("F2 (QK 60%): Dog barking", p_vid)
+
     def test_rubric_proposal_prompt(self):
         client = GeminiJudgeClient(api_keys=["k1"])
         z = {"l_mid": 9, "z_all": "A fox calling at night", "z_focus": "A short animal call", "kept_spans": []}

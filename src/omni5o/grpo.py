@@ -57,6 +57,7 @@ class OMNI5OScriptArguments:
     k_sink: int = field(default=2)
     speech_probe_enabled: bool = field(default=True)
     bottleneck_max_tokens: int = field(default=40)
+    audio_segments: int = field(default=3, metadata={"help": "Temporal segments for Paradigm I audio timeline (1 disables)"})
 
     # OMNI5O Decoupled Gemini-3.1-Pro Judge & Per-Question Evolving Rubrics
     judge_model: str = field(default=DEFAULT_GEMINI_MODEL)

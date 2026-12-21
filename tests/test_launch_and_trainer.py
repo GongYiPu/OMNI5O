@@ -49,6 +49,7 @@ class TestLaunchAndCompile(unittest.TestCase):
         self.assertIn("--rubric_max_new 3", cmd)
         self.assertIn("omni5o_7b_slow_gemini31_400_seed42/question_rubrics.jsonl", cmd)
         self.assertIn("--beta 0.01", cmd)
+        self.assertIn("--audio_segments 3", cmd)
         self.assertIn("omni5o_judge", cmd)
 
     def test_dry_run_eval_audiorubrics_and_server66(self):

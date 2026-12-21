@@ -83,7 +83,10 @@ def _normalize_weights(rubrics: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 # Carried over on every visit, so the core grounding and anti-prior checks are never lost.
 ANCHOR_IDS = ("R1", "R2")
 # The z readouts are reference information for the judge, never a rubric.
-_READOUT_MENTION = re.compile(r"z_all|z_focus|z_speech|l_mid|readout", re.IGNORECASE)
+_READOUT_MENTION = re.compile(
+    r"z_all|z_focus|z_speech|z_v|z_a|z_v_focus|z_a_focus|z_joint|audio_timeline|visual_timeline|l_mid|readout",
+    re.IGNORECASE,
+)
 
 
 def accept_new_rubrics(
