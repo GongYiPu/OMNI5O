@@ -38,7 +38,11 @@ except ImportError:  # pragma: no cover
     Qwen2_5OmniModel = None
     Qwen2_5OmniThinkerForConditionalGeneration = None
 
-from omni5o.bottleneck import decode_intuition_from_bottleneck, extract_student_bottleneck_inputs
+from omni5o.bottleneck import (
+    decode_intuition_from_bottleneck,
+    extract_rollout_kept_spans,
+    extract_student_bottleneck_inputs,
+)
 from omni5o.debug_utils import wait_for_debugger_if_rank0
 from omni5o.rubric_pool import QuestionRubricStore
 
@@ -403,10 +407,29 @@ class OMNI5OGRPOTrainer(Trainer):
         gen_kwargs = dict(**prompt_inputs, generation_config=self.generation_config)
 
         # Synchronized generation + Student Layer-L_mid bottleneck state extraction
+        B = len(inputs)
+        prompt_length = prompt_ids.size(1)
         bottleneck_state = None
         want_omni5o = self.omni5o_enabled and len(inputs) == 1 and len(audio_inputs) == 1 and not av
         with unwrap_model_for_generation(model, self.accelerator, gather_deepspeed3_params=True) as unwrapped_model:
             prompt_completion_ids = unwrapped_model.generate(**gen_kwargs)
+            # Align tensor layout once: (num_gen, B, L) -> (B * num_gen, L)
+            prompt_completion_ids = (
+                prompt_completion_ids.view(self.num_generations, B, -1)
+                .permute(1, 0, 2)
+                .contiguous()
+                .view(B * self.num_generations, -1)
+            )
+            completion_ids = prompt_completion_ids[:, prompt_length:]
+            is_eos = torch.zeros_like(completion_ids, dtype=torch.bool)
+            for tid in (self._eos_token_ids or [self.processing_class.eos_token_id]):
+                if tid is not None:
+                    is_eos |= completion_ids == tid
+            eos_idx = torch.full((is_eos.size(0),), is_eos.size(1), dtype=torch.long, device=device)
+            eos_idx[is_eos.any(dim=1)] = is_eos.int().argmax(dim=1)[is_eos.any(dim=1)]
+            seq_idx = torch.arange(is_eos.size(1), device=device).expand(is_eos.size(0), -1)
+            completion_mask = (seq_idx <= eos_idx.unsqueeze(1)).int()
+
             if want_omni5o:
                 was_tr = unwrapped_model.training
                 unwrapped_model.eval()
@@ -415,6 +438,19 @@ class OMNI5OGRPOTrainer(Trainer):
                         unwrapped_model,
                         self.processing_class,
                         prompt_inputs,
+                        str(inputs[0].get("problem", "")),
+                        l_mid=self.omni5o_l_mid,
+                        l_qk=self.omni5o_l_qk,
+                        keep_frac=self.omni5o_keep_frac,
+                        k_sink=self.omni5o_k_sink,
+                    )
+                    bottleneck_state["rollout_kept_spans"] = extract_rollout_kept_spans(
+                        unwrapped_model,
+                        self.processing_class,
+                        prompt_inputs,
+                        prompt_completion_ids,
+                        prompt_length,
+                        completion_mask,
                         str(inputs[0].get("problem", "")),
                         l_mid=self.omni5o_l_mid,
                         l_qk=self.omni5o_l_qk,
@@ -458,26 +494,6 @@ class OMNI5OGRPOTrainer(Trainer):
                     finally:
                         if was_tr:
                             unwrapped_model.train()
-
-        # Align tensor layout: (num_gen, B, L) -> (B * num_gen, L)
-        B = len(inputs)
-        prompt_completion_ids = (
-            prompt_completion_ids.view(self.num_generations, B, -1)
-            .permute(1, 0, 2)
-            .contiguous()
-            .view(B * self.num_generations, -1)
-        )
-        prompt_length = prompt_ids.size(1)
-        completion_ids = prompt_completion_ids[:, prompt_length:]
-
-        is_eos = torch.zeros_like(completion_ids, dtype=torch.bool)
-        for tid in (self._eos_token_ids or [self.processing_class.eos_token_id]):
-            if tid is not None:
-                is_eos |= completion_ids == tid
-        eos_idx = torch.full((is_eos.size(0),), is_eos.size(1), dtype=torch.long, device=device)
-        eos_idx[is_eos.any(dim=1)] = is_eos.int().argmax(dim=1)[is_eos.any(dim=1)]
-        seq_idx = torch.arange(is_eos.size(1), device=device).expand(is_eos.size(0), -1)
-        completion_mask = (seq_idx <= eos_idx.unsqueeze(1)).int()
 
         prompt_inputs.pop("input_ids")
         prompt_inputs.pop("attention_mask")

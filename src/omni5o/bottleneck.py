@@ -16,7 +16,14 @@ import math
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from omni5o.evidence import QKRecorder, StopForward, audio_token_counts, build_token_meta, question_positions
+from omni5o.evidence import (
+    QKRecorder,
+    StopForward,
+    audio_token_counts,
+    build_token_meta,
+    question_positions,
+    reasoning_span,
+)
 
 NEUTRAL_AUDIO_PROMPT_P0 = "Describe the exact sounds, music, or speech heard in 8 to 20 words."
 SPEECH_AUDIO_PROMPT = (
@@ -369,6 +376,100 @@ def extract_student_bottleneck_inputs(
     )
 
 
+def extract_rollout_kept_spans(
+    student_model,
+    processor,
+    prompt_inputs: Dict[str, Any],
+    prompt_completion_ids,
+    prompt_length: int,
+    completion_mask,
+    question: str,
+    l_mid: Optional[int] = None,
+    l_qk: Optional[Sequence[int]] = None,
+    keep_frac: float = 0.35,
+    k_sink: int = 2,
+) -> List[List[Tuple[float, float]]]:
+    """Extract per-rollout attended audio spans (`kept_spans_i`) in ONE early-stopped QK pass.
+
+    Designed to run inside `unwrap_model_for_generation(model, ...)` after `generate()`,
+    while ZeRO-3 parameters are already gathered and under `torch.no_grad()`.
+    Matches Qwen2.5-Omni's forward contract: vision keys are tiled G times, while
+    `input_features` / `feature_attention_mask` stay at batch size 1.
+    """
+    import torch
+
+    n_gen = int(prompt_completion_ids.size(0))
+    if n_gen == 0:
+        return []
+
+    cfg = student_model.config
+    n_layers = getattr(cfg, "num_hidden_layers", None) or len(_decoder_layers(student_model))
+    _, qk_layers = resolve_layers(n_layers, l_mid, l_qk)
+
+    tok = processor.tokenizer
+    prompt_ids = prompt_inputs["input_ids"][0].tolist()
+    token_ids = {
+        k: getattr(cfg, attr)
+        for k, attr in (("image", "image_token_index"), ("video", "video_token_index"), ("audio", "audio_token_index"))
+        if getattr(cfg, attr, None) is not None
+    }
+    if "audio" not in token_ids:
+        return [[] for _ in range(n_gen)]
+    m_pos = [i for i, t in enumerate(prompt_ids) if t == token_ids["audio"]]
+    if not m_pos:
+        return [[] for _ in range(n_gen)]
+
+    im_end = tok.convert_tokens_to_ids("<|im_end|>")
+    q_ids = tok(question or "", add_special_tokens=False)["input_ids"]
+    q_pos = question_positions(prompt_ids, q_ids, m_pos, im_end) if q_ids else []
+
+    fwd_inputs = {
+        k: v
+        for k, v in prompt_inputs.items()
+        if k not in ("input_ids", "attention_mask", "second_per_grid_ts")
+    }
+    for key in ("pixel_values", "image_grid_thw", "pixel_values_videos", "video_grid_thw", "video_second_per_grid"):
+        v = fwd_inputs.get(key)
+        if v is not None:
+            fwd_inputs[key] = v.repeat(n_gen, *([1] * (v.dim() - 1))) if torch.is_tensor(v) else list(v) * n_gen
+    p_mask = prompt_inputs["attention_mask"]
+    if p_mask.size(0) == 1 and n_gen > 1:
+        p_mask = p_mask.repeat(n_gen, 1)
+    fwd_inputs["input_ids"] = prompt_completion_ids
+    fwd_inputs["attention_mask"] = torch.cat([p_mask, completion_mask.to(p_mask.dtype)], dim=1)
+
+    with QKRecorder(student_model, qk_layers, all_rows=True, stop_early=True) as rec:
+        with torch.no_grad():
+            try:
+                student_model(**fwd_inputs, use_cache=False)
+            except StopForward:
+                pass
+
+    fam = prompt_inputs.get("feature_attention_mask")
+    metas = build_token_meta(
+        prompt_ids,
+        token_ids,
+        audio_token_counts=audio_token_counts(fam.sum(-1).tolist()) if fam is not None else (),
+    )
+    spans = [(float(m.start or 0.0), float(m.end or 0.0)) for m in metas]
+
+    out: List[List[Tuple[float, float]]] = []
+    for g in range(n_gen):
+        n_valid = int(completion_mask[g].sum().item())
+        comp_ids_g = prompt_completion_ids[g, prompt_length : prompt_length + n_valid].tolist()
+        pieces = [tok.decode([tid], skip_special_tokens=False) for tid in comp_ids_g]
+        s, e = reasoning_span(pieces)
+        if e > s:
+            r_pos = list(range(prompt_length + s, prompt_length + e))
+        else:
+            p_end = prompt_length - 1
+            r_pos = list(q_pos) + ([p_end] if p_end >= 0 and p_end not in q_pos else [])
+        qk_list_g = [(rec.qk[l][0][g], rec.qk[l][1][g]) for l in qk_layers]
+        _, top_idx_g = compute_temporal_focus_mask(qk_list_g, m_pos, r_pos, keep_frac=keep_frac, k_sink=k_sink)
+        out.append(merge_kept_spans(spans, top_idx_g))
+    return out
+
+
 def decode_intuition_from_bottleneck(
     decoder_model,
     processor,
@@ -387,6 +488,7 @@ def decode_intuition_from_bottleneck(
             l_mid=bottleneck_state.get("l_mid", 0),
             l_qk=bottleneck_state.get("l_qk", []),
             kept_spans=[],
+            rollout_kept_spans=bottleneck_state.get("rollout_kept_spans"),
         )
 
     mid_layer = int(bottleneck_state["l_mid"])
@@ -415,6 +517,7 @@ def decode_intuition_from_bottleneck(
         l_mid=mid_layer,
         l_qk=bottleneck_state["l_qk"],
         kept_spans=bottleneck_state["kept_spans"],
+        rollout_kept_spans=bottleneck_state.get("rollout_kept_spans"),
     )
 
 

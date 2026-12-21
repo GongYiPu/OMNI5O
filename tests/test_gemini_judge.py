@@ -93,6 +93,18 @@ class TestGeminiJudge(unittest.TestCase):
         grading = client.build_process_prompt("Which animal?", answers, z, SEED_RUBRICS)
         self.assertNotIn("Ground Truth", grading)
         self.assertNotIn(", correct]", grading)
+        self.assertNotIn("Attended Audio Spans:", grading)
+
+        # Rollout-level kept_spans_i appear in candidate headers for both prompts when provided
+        z_roll = {**z, "rollout_kept_spans": [[(0.1, 0.45), (1.2, 1.6)], []]}
+        proc_roll = client.build_process_prompt("Which animal?", answers, z_roll, SEED_RUBRICS)
+        self.assertIn("C1 [Answer: A | Attended Audio Spans: [0.10s-0.45s], [1.20s-1.60s]]", proc_roll)
+        self.assertIn("C2 [Answer: B]", proc_roll)
+        prop_roll = client.build_rubric_proposal_prompt("Which animal?", "A", answers, [True, False], z_roll, SEED_RUBRICS)
+        self.assertIn("C1 [Answer: A, correct | Attended Audio Spans: [0.10s-0.45s], [1.20s-1.60s]]", prop_roll)
+        self.assertIn("C2 [Answer: B, wrong]", prop_roll)
+        rubric_block = proc_roll.split("[Active Dynamic Rubrics]:")[1].split("[Candidate Rollouts]:")[0]
+        self.assertNotIn("Attended Audio Spans", rubric_block)
 
     def test_grade_process_batch(self):
         client = GeminiJudgeClient(api_keys=["k1"], max_retries=1)

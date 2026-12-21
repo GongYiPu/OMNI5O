@@ -44,6 +44,8 @@ INTUITION_READOUT_GUIDE = (
     "a sound solely for being absent from z_focus.)\n"
     "- z_speech (On-Demand Speech Probe, when shown): spoken-content/tone readout triggered when z_all "
     "mentions speech or vocals.\n"
+    "- Attended Audio Spans (per candidate header, when shown): top-35% audio time segments that candidate's "
+    "own <think> reasoning attended to in the student's QK layers (reference only, never a grading criterion).\n"
     "These readouts are extra reference information for you, NOT grading criteria. They are very brief and may be "
     "incomplete or wrong: a sound missing from a readout does not prove the student missed it, and when a readout "
     "conflicts with the original audio, the original audio is right."
@@ -116,11 +118,19 @@ def _readout_block(intuition: Dict[str, Any]) -> str:
     )
 
 
-def _candidate_block(completions: Sequence[str], correct: Optional[Sequence[bool]] = None) -> str:
+def _candidate_block(
+    completions: Sequence[str],
+    correct: Optional[Sequence[bool]] = None,
+    rollout_kept_spans: Optional[Sequence[Sequence[Tuple[float, float]]]] = None,
+) -> str:
     blocks = []
     for i, c in enumerate(completions, 1):
         mark = "" if correct is None else (", correct" if correct[i - 1] else ", wrong")
-        blocks.append(f"--- C{i} [Answer: {_extract_answer(c) or '?'}{mark}] ---\n{_extract_think(c)}")
+        span_part = ""
+        if rollout_kept_spans and i - 1 < len(rollout_kept_spans) and rollout_kept_spans[i - 1]:
+            spans_str = ", ".join(f"[{s:.2f}s-{e:.2f}s]" for s, e in rollout_kept_spans[i - 1])
+            span_part = f" | Attended Audio Spans: {spans_str}"
+        blocks.append(f"--- C{i} [Answer: {_extract_answer(c) or '?'}{mark}{span_part}] ---\n{_extract_think(c)}")
     return "\n\n".join(blocks)
 
 
@@ -320,7 +330,7 @@ class GeminiJudgeClient:
             f"[Question]: {question}\n\n"
             f"{_readout_block(intuition)}\n\n"
             f"[Active Dynamic Rubrics]:\n{rubric_lines}\n\n"
-            f"[Candidate Rollouts]:\n{_candidate_block(completions)}\n\n"
+            f"[Candidate Rollouts]:\n{_candidate_block(completions, rollout_kept_spans=intuition.get('rollout_kept_spans'))}\n\n"
             "For each candidate, return binary Yes/No per rubric ID and a process grounding score in [0.0, 1.0].\n"
             "Return strict JSON (no fences):\n"
             "{\"verdicts\": [{\"id\": \"C1\", \"rubrics\": {\"R1\": \"Yes|No\", ...}, \"score\": float, \"note\": \"<short>\"}, ...]}"
@@ -392,7 +402,7 @@ class GeminiJudgeClient:
             f"[Ground Truth]: {gt or 'n/a'}\n\n"
             f"{_readout_block(intuition)}\n\n"
             f"[Current Rubrics of This Question]:\n{cur_block}\n\n"
-            f"[Candidate Answers]:\n{_candidate_block(completions, correct)}\n\n"
+            f"[Candidate Answers]:\n{_candidate_block(completions, correct, rollout_kept_spans=intuition.get('rollout_kept_spans'))}\n\n"
             "Return strict JSON (no fences):\n"
             "{\"diagnosis\": {\"mode\": \"...\", \"reason\": \"<short>\"}, "
             "\"add_rubrics\": [{\"title\": \"...\", \"category\": \"...\", \"criterion\": \"...\", \"weight\": 0.25}]}"

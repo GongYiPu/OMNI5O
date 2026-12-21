@@ -6,6 +6,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from omni5o.bottleneck import (
     compute_temporal_focus_mask,
+    decode_intuition_from_bottleneck,
+    extract_rollout_kept_spans,
     merge_kept_spans,
     register_prefill_bottleneck_hook,
     resolve_layers,
@@ -58,6 +60,23 @@ class TestBottleneck(unittest.TestCase):
     def test_merge_kept_spans(self):
         spans = [(0.0, 0.04), (0.04, 0.08), (0.08, 0.12), (0.50, 0.54)]
         self.assertEqual(merge_kept_spans(spans, [0, 1, 3]), [(0.0, 0.08), (0.50, 0.54)])
+
+    def test_rollout_kept_spans_signature_and_propagation(self):
+        import inspect
+
+        sig = inspect.signature(extract_rollout_kept_spans)
+        for param in ("student_model", "processor", "prompt_inputs", "prompt_completion_ids", "prompt_length", "completion_mask", "question"):
+            self.assertIn(param, sig.parameters)
+
+        roll_spans = [[(0.2, 0.6)], [(1.0, 1.4)]]
+        try:
+            import numpy as np  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy required for decode_intuition_from_bottleneck empty-state propagation")
+        empty = decode_intuition_from_bottleneck(
+            None, None, {"h_aud_mid": None, "l_mid": 9, "l_qk": [7, 9, 19], "rollout_kept_spans": roll_spans}, []
+        )
+        self.assertEqual(empty["rollout_kept_spans"], roll_spans)
 
     @unittest.skipUnless(HAS_TORCH, "PyTorch required for forward pre-hook test")
     def test_prefill_only_hook_never_mutates_decode(self):
