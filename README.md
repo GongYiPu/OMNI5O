@@ -42,7 +42,7 @@
 ## 核心模块
 
 1. **中层音频瓶颈自述重建（[bottleneck.py](src/omni5o/bottleneck.py)）**：早停前向提取 $\mathbf{H}_A^{(L_{\text{mid}})}$ 与 Top-35% QK 聚焦帧，复用冻结 `ref_model` 解码 `z_all`、`z_focus` 与按需 `z_speech`。
-2. **方法 3A：打分期职责解耦（[gemini_judge.py](src/omni5o/gemini_judge.py) & [reward.py](src/omni5o/reward.py)）**：`accuracy` 与 `s_proc` 职责分离并通过 `(0.5 + 0.5 * s_proc)` 联动门控；`z` 读出严格作为参考信息。
+2. **方法 3A：打分期职责解耦（[gemini_judge.py](src/omni5o/gemini_judge.py) & [reward.py](src/omni5o/reward.py)）**：`accuracy` 与 `s_proc` 职责分离并通过 `(0.5 + 0.5 * s_proc)` 联动门控；`z` 读出严格作为参考信息。`s_proc` 只由 Rubric 的 Yes/No 加权通过率计算，不掺入 Judge 自己给的整体分。
 3. **方法 3B：逐题演化 + 锚点常驻（[rubric_pool.py](src/omni5o/rubric_pool.py)）**：每题独立维护 `question_rubrics.jsonl`，先带真值提案再盲测打分，强制 `R1/R2` 参与当次计分与跨次保留。
 4. **稳健 GRPO 训练器（[grpo_trainer.py](src/omni5o/trainer/grpo_trainer.py)）**：Dr.GRPO 优势、token-level loss/KL、KL clamp、`<|im_end|>` 截断对齐。
 
@@ -62,7 +62,9 @@
 
 ## 快速启动（`main`）
 
-默认参数：`BETA=0.01`、`RUBRIC_TOP_K=5`、`RUBRIC_MAX_NEW=3`、`ACC_WEIGHT=0.9`、`FORMAT_WEIGHT=0.1`、`OVERTHINK_WEIGHT=0.05`、`OMNI5O_WEIGHT=0.3`、`OVERTHINK_LMAX=256`。
+默认参数：`BETA=0.01`、`RUBRIC_TOP_K=5`、`RUBRIC_MAX_NEW=3`、`ACC_WEIGHT=0.9`、`FORMAT_WEIGHT=0.1`、`OVERTHINK_WEIGHT=0.05`、`OMNI5O_WEIGHT=0.3`、`OVERTHINK_LMAX=256`、`USE_JUDGE_OVERALL=false`。
+
+`USE_JUDGE_OVERALL=true` 恢复旧的 `s_proc` 算法（Rubric 通过率与 Judge 整体分各占一半），仅用于对照；对照时请另设 `RUN_NAME`，否则两次运行会写进同一个目录。
 
 ```bash
 cd /path/to/OMNI5O
