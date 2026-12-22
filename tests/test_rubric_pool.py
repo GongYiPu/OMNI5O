@@ -90,9 +90,12 @@ class TestQuestionRubrics(unittest.TestCase):
 
     def test_rubrics_that_separate_nothing_leave_the_set_unchanged(self):
         store = QuestionRubricStore(self.path)
-        out = visit(store, FakeJudge({"add_rubrics": [rubric("Echo")]}, {}, overall=[0.9, 0.5, 0.5, 0.1]))
+        out = visit(store, FakeJudge({"add_rubrics": [rubric("Echo")]}, {}))
         self.assertEqual([r["id"] for r in store.rubrics_for("q1", "Which animal?")[0]], ["R1", "R2", "R3", "R4"])
-        # All rubrics pass for everyone, so the order comes from the judge's own score
+        # All rubrics pass for everyone, so no answer is preferred
+        self.assertEqual(out["scores"], [1.0] * 4)
+        # Only a judge asked for its own score (use_judge_overall) can still order them
+        out = visit(store, FakeJudge({"add_rubrics": [rubric("Echo")]}, {}, overall=[0.9, 0.5, 0.5, 0.1]))
         for got, want in zip(out["scores"], [0.95, 0.75, 0.75, 0.55]):
             self.assertAlmostEqual(got, want)
 
