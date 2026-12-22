@@ -350,7 +350,7 @@ def decode_multimodal_bottleneck(
     kw_name = _audio_kwarg_name(processor)
     proc_kw: Dict[str, Any] = {"text": [text], "return_tensors": "pt", "padding": True}
     if imgs:
-        proc_kw["images"] = imgs
+        proc_kw.update(images=imgs, do_resize=False)  # already the size of the student's grid
     if muted_wav is not None:
         proc_kw[kw_name] = [muted_wav]
     batch = processor(**proc_kw)
@@ -473,6 +473,16 @@ def _compute_frame_slices(grid_thw, n_v_tok: int, w_v: Sequence[float]) -> List[
     return [(0, n_v_tok, 1.0)]
 
 
+def _carrier_image_sizes(grid_thw, patch: int) -> List[Tuple[int, int]]:
+    """(width, height) of one blank image per time block of the student's own visual grid.
+
+    A video merges every 2 frames into one time block and an image is one block, so the carrier
+    gets exactly as many visual tokens as the student has.
+    """
+    rows = grid_thw.tolist() if hasattr(grid_thw, "tolist") else (grid_thw or [])
+    return [(int(w) * patch, int(h) * patch) for t, h, w in rows for _ in range(int(t))]
+
+
 def extract_student_bottleneck_inputs(
     student_model,
     processor,
@@ -538,7 +548,7 @@ def extract_student_bottleneck_inputs(
     if not a_pos and not v_pos:
         return dict(
             h_aud_mid=None, top_idx=[], kept_spans=[], audio_windows=[],
-            h_vis_mid=None, top_v_idx=[], visual_kind=None, frame_slices=[],
+            h_vis_mid=None, top_v_idx=[], visual_kind=None, frame_slices=[], carrier_sizes=[],
             alpha_v=0.0, alpha_a=0.0, l_mid=mid_layer, l_qk=qk_layers,
         )
 
@@ -566,11 +576,13 @@ def extract_student_bottleneck_inputs(
     h_vis_mid = None
     top_v_idx: List[int] = []
     frame_slices: List[Tuple[int, int, float]] = []
+    carrier_sizes: List[Tuple[int, int]] = []
     if v_pos:
         h_vis_mid = rec.hidden[mid_layer][v_pos].detach().float().cpu()
         w_v, top_v_idx = compute_temporal_focus_mask(qk_list, v_pos, r_pos, keep_frac=keep_frac, k_sink=0)
-        grid_key = "video_grid_thw" if visual_kind == "video" else "image_grid_thw"
-        frame_slices = _compute_frame_slices(fwd_inputs.get(grid_key), len(v_pos), w_v)
+        grid = fwd_inputs.get("video_grid_thw" if visual_kind == "video" else "image_grid_thw")
+        frame_slices = _compute_frame_slices(grid, len(v_pos), w_v)
+        carrier_sizes = _carrier_image_sizes(grid, processor.image_processor.patch_size)
 
     return dict(
         h_aud_mid=h_aud_mid,
@@ -581,6 +593,7 @@ def extract_student_bottleneck_inputs(
         top_v_idx=top_v_idx,
         visual_kind=visual_kind,
         frame_slices=frame_slices,
+        carrier_sizes=carrier_sizes,
         alpha_v=alpha_v,
         alpha_a=alpha_a,
         l_mid=mid_layer,
@@ -588,27 +601,10 @@ def extract_student_bottleneck_inputs(
     )
 
 
-def _make_blank_images(image_inputs: Optional[Sequence[Any]], video_inputs: Optional[Sequence[Any]], n_needed: int) -> List[Any]:
+def _make_blank_images(sizes: Sequence[Tuple[int, int]]) -> List[Any]:
     from PIL import Image
 
-    sizes: List[Tuple[int, int]] = []
-    if image_inputs:
-        for im in image_inputs:
-            if hasattr(im, "size"):
-                sizes.append((int(im.size[0]), int(im.size[1])))
-    elif video_inputs:
-        v0 = video_inputs[0]
-        if hasattr(v0, "shape") and len(v0.shape) >= 4:
-            # Typical tensor shape [T, C, H, W] or [T, H, W, C]
-            t = int(v0.shape[0])
-            if v0.shape[1] in (1, 3, 4):
-                h, w = int(v0.shape[2]), int(v0.shape[3])
-            else:
-                h, w = int(v0.shape[1]), int(v0.shape[2])
-            sizes = [(w, h)] * max(1, t)
-    if not sizes:
-        sizes = [(224, 224)] * max(1, n_needed)
-    return [Image.new("RGB", sz, (0, 0, 0)) for sz in sizes]
+    return [Image.new("RGB", size, (0, 0, 0)) for size in sizes]
 
 
 def decode_intuition_from_bottleneck(
@@ -618,8 +614,6 @@ def decode_intuition_from_bottleneck(
     audio_wav=None,
     speech_probe_enabled: bool = True,
     max_new_tokens: int = 40,
-    image_inputs: Optional[Sequence[Any]] = None,
-    video_inputs: Optional[Sequence[Any]] = None,
     audio_segments: int = 3,
 ) -> Dict[str, Any]:
     """Decode Paradigm I structured spacetime PID readouts (`arm_p1_struct`) on frozen `decoder_model`."""
@@ -650,11 +644,7 @@ def decode_intuition_from_bottleneck(
         if (audio_wav is not None and h_aud_mid is not None)
         else None
     )
-    blank_imgs = (
-        _make_blank_images(image_inputs, video_inputs, max(1, len(frame_slices)))
-        if h_vis_mid is not None
-        else []
-    )
+    blank_imgs = _make_blank_images(bottleneck_state.get("carrier_sizes") or []) if h_vis_mid is not None else []
 
     def _decode_audio_timeline(imgs_for_carrier: Optional[Sequence[Any]] = None) -> List[Dict[str, Any]]:
         if h_aud_mid is None or muted_wav is None or int(audio_segments) <= 1 or len(audio_windows) <= 1:
@@ -697,8 +687,8 @@ def decode_intuition_from_bottleneck(
                     h_vis_mid=h_vis_mid, h_aud_mid=None, v_idx=top_v_idx,
                     max_new_tokens=min(28, max_new_tokens),
                 )
-        except RuntimeError:
-            # Exotic video grid shapes degrade gracefully to audio-only readouts.
+        except RuntimeError as err:
+            print(f"[OMNI5O] warning: visual readout failed, the judge gets no z_v for this question: {err}")
             z_v, z_v_focus, visual_timeline = "", "", []
 
     has_visual = bool(z_v or visual_timeline)
@@ -720,7 +710,8 @@ def decode_intuition_from_bottleneck(
                 muted_wav=muted_wav, blank_images=blank_imgs,
                 h_vis_mid=h_vis_mid, h_aud_mid=h_aud_mid, max_new_tokens=max_new_tokens,
             )
-        except RuntimeError:
+        except RuntimeError as err:
+            print(f"[OMNI5O] warning: joint readout failed, z_all falls back to z_a: {err}")
             z_all = z_a
     elif h_aud_mid is not None and muted_wav is not None:
         z_all = decode_audio_bottleneck(

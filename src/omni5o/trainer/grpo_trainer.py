@@ -443,8 +443,6 @@ class OMNI5OGRPOTrainer(Trainer):
                         audio_wav=audio_inputs[0] if audio_inputs else None,
                         speech_probe_enabled=self.omni5o_speech_probe,
                         max_new_tokens=self.omni5o_max_cap_tokens,
-                        image_inputs=image_inputs or None,
-                        video_inputs=video_inputs or None,
                         audio_segments=self.omni5o_audio_segments,
                     )
             else:
@@ -461,8 +459,6 @@ class OMNI5OGRPOTrainer(Trainer):
                             audio_wav=audio_inputs[0] if audio_inputs else None,
                             speech_probe_enabled=self.omni5o_speech_probe,
                             max_new_tokens=self.omni5o_max_cap_tokens,
-                            image_inputs=image_inputs or None,
-                            video_inputs=video_inputs or None,
                             audio_segments=self.omni5o_audio_segments,
                         )
                     finally:
