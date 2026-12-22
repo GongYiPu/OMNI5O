@@ -45,7 +45,7 @@
    - 复用 GRPO 已加载的冻结 `ref_model`，通过 prefill-only 钩子注入等长静音载波，解码 `z_all`（全量音频自述）、`z_focus`（Top-35% 聚焦帧自述）与按需语音探针 `z_speech`（仅当 `z_all` 检测到人声/语音时触发）。
 2. **方法 3A：打分期职责解耦（[gemini_judge.py](src/omni5o/gemini_judge.py) & [reward.py](src/omni5o/reward.py)）**
    - **Factuality 通道**：仅看干净原音频（+ 精确答案 `accuracy_reward`），隔离有损文本重建干扰；
-   - **Process / Grounding 通道**：`Gemini-3.1-Pro` 以原音频为准按 Rubric 给 `<think>` 打分，`(z_all, z_focus, [z_speech])` 仅作辅助诊断参考。
+   - **Process / Grounding 通道**：`Gemini-3.1-Pro` 以原音频为准按 Rubric 给 `<think>` 打分，`(z_all, z_focus, [z_speech])` 仅作辅助诊断参考；`s_proc` 只由 Rubric 的 Yes/No 加权通过率计算，不掺入 Judge 自己给的整体分。
 3. **方法 3B：全局共享动态 Rubric 池（[rubric_pool.py](src/omni5o/rubric_pool.py)）**
    - 使用 `DynamicRubricPool`（`rubric_pool.json`，默认 `RUBRIC_POOL_CAPACITY=8`、`RUBRIC_UPDATE_BATCH=16`），将答错题与疑似先验蒙对题缓存至 `hard_cases.jsonl`；
    - 每 `RUBRIC_UPDATE_EVERY=100` 步由 Rank 0 结合原音频、真值与参考读出归因失败模式并更新共享池，原子落盘同步全卡。
@@ -66,7 +66,9 @@
 
 ## 快速启动（`judge-z-reference`）
 
-默认参数：`BETA=0.02`、`RUBRIC_UPDATE_EVERY=100`、`RUBRIC_POOL_CAPACITY=8`、`RUBRIC_UPDATE_BATCH=16`、`num_generations=8`、`grad_accum=2`、`max_completion_length=500`。
+默认参数：`BETA=0.02`、`RUBRIC_UPDATE_EVERY=100`、`RUBRIC_POOL_CAPACITY=8`、`RUBRIC_UPDATE_BATCH=16`、`num_generations=8`、`grad_accum=2`、`max_completion_length=500`、`USE_JUDGE_OVERALL=false`。
+
+`USE_JUDGE_OVERALL=true` 恢复旧的 `s_proc` 算法（Rubric 通过率与 Judge 整体分各占一半），仅用于对照；对照时请另设 `RUN_NAME`，否则两次运行会写进同一个目录。
 
 ```bash
 cd /path/to/OMNI5O

@@ -106,14 +106,33 @@ class TestGeminiJudge(unittest.TestCase):
         }
         with patch.object(client, "_call_json", return_value=fake_resp):
             scores, notes = client.score_process_batch("", "Weather?", ["c1", "c2"], intuition, SEED_RUBRICS)
-        self.assertAlmostEqual(scores[0], 0.95)
-        self.assertAlmostEqual(scores[1], 0.05)
+        self.assertAlmostEqual(scores[0], 1.0)
+        self.assertAlmostEqual(scores[1], 0.0)
         self.assertEqual(notes, ["grounded", "prior guess"])
 
         with patch.object(client, "_call_json", return_value=None):
             fb_scores, fb_notes = client.score_process_batch("", "Weather?", ["c1", "c2"], intuition, SEED_RUBRICS)
         self.assertEqual(fb_scores, [0.5, 0.5])
         self.assertEqual(fb_notes, ["", ""])
+
+    def test_process_score_comes_from_rubrics_unless_overall_is_asked_for(self):
+        # The judge's own scores contradict its Yes/No answers on purpose; C3 has no Yes/No answers at all
+        reply = {
+            "verdicts": [
+                {"id": "C1", "rubrics": dict.fromkeys(("R1", "R2", "R3", "R4"), "Yes"), "score": 0.0},
+                {"id": "C2", "rubrics": dict.fromkeys(("R1", "R2", "R3", "R4"), "No"), "score": 1.0},
+                {"id": "C3", "score": 0.9},
+            ]
+        }
+        for use_overall, want in ((False, [1.0, 0.0, 0.5]), (True, [0.5, 0.5, 0.9])):
+            client = GeminiJudgeClient(api_keys=["k1"], use_judge_overall=use_overall)
+            prompt = client.build_process_prompt("Weather?", ["c1", "c2", "c3"], {}, SEED_RUBRICS)
+            self.assertEqual("process grounding score" in prompt, use_overall)
+            self.assertEqual("\"score\": float" in prompt, use_overall)
+            with patch.object(client, "_call_json", return_value=reply):
+                scores, _ = client.score_process_batch("", "Weather?", ["c1", "c2", "c3"], {}, SEED_RUBRICS)
+            for got, expected in zip(scores, want):
+                self.assertAlmostEqual(got, expected)
 
     def test_evolving_rubric_system_prompt_integration(self):
         client = GeminiJudgeClient(api_keys=["k1"])

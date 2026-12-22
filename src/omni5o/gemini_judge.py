@@ -11,6 +11,8 @@ Implements Method 3A strict scoring-time decoupling:
     (zero Ch2 caption contamination, preserving ~0.93+ factual accuracy).
   - Process/Grounding head (`score_process_batch`): sees raw audio + <think> +
     Ch2 `(z_all, z_focus, [z_speech])` + active Dynamic Rubric Pool R_t.
+    It answers Yes/No per rubric, and the process score comes from those answers alone;
+    `use_judge_overall=True` also asks for an overall 0-1 score and averages it in.
 """
 from __future__ import annotations
 
@@ -137,6 +139,7 @@ class GeminiJudgeClient:
         timeout: int = 90,
         max_retries: int = 4,
         rubric_system_prompt_path: Optional[str] = None,
+        use_judge_overall: bool = False,
     ):
         self.model = model or os.environ.get("JUDGE_MODEL") or DEFAULT_GEMINI_MODEL
         self.backend = (backend or os.environ.get("JUDGE_BACKEND") or "gemini").lower()
@@ -157,6 +160,7 @@ class GeminiJudgeClient:
         ).rstrip("/")
         self.timeout = int(timeout)
         self.max_retries = int(max_retries)
+        self.use_judge_overall = bool(use_judge_overall)
         self.rubric_system_prompt = load_evolving_rubric_system_prompt(rubric_system_prompt_path)
 
     def _next_key(self) -> str:
@@ -323,6 +327,9 @@ class GeminiJudgeClient:
             f"--- C{i} [Answer: {_extract_answer(c) or '?'}] ---\n{_extract_think(c)}"
             for i, c in enumerate(completions, 1)
         )
+        ask, own_score = "binary Yes/No for every rubric ID", ""
+        if self.use_judge_overall:
+            ask, own_score = "binary Yes/No per rubric ID and a process grounding score in [0.0, 1.0]", "\"score\": float, "
         return (
             "You are an expert multimodal grounding and process-rubric judge. Listen to the attached original audio and "
             f"grade EACH candidate C1..C{len(completions)} against the dynamic rubrics. The student's question-free L_mid "
@@ -340,9 +347,10 @@ class GeminiJudgeClient:
             f"{ch2_block}\n\n"
             f"[Active Dynamic Rubrics]:\n{rubric_lines}\n\n"
             f"[Candidate Rollouts]:\n{cand_block}\n\n"
-            "For each candidate, return binary Yes/No per rubric ID and a process grounding score in [0.0, 1.0].\n"
+            f"For each candidate, return {ask}.\n"
             "Return strict JSON (no fences):\n"
-            "{\"verdicts\": [{\"id\": \"C1\", \"rubrics\": {\"R1\": \"Yes|No\", ...}, \"score\": float, \"note\": \"<short>\"}, ...]}"
+            "{\"verdicts\": [{\"id\": \"C1\", \"rubrics\": {\"R1\": \"Yes|No\", ...}, "
+            f"{own_score}\"note\": \"<short>\"}}, ...]}}"
         )
 
     def score_process_batch(
@@ -372,20 +380,20 @@ class GeminiJudgeClient:
                 notes.append("")
                 continue
             rmap = item.get("rubrics")
+            own = item.get("score") if self.use_judge_overall else None
             if isinstance(rmap, dict) and rmap and weights:
                 w_sum = sum(weights.get(k, 0.0) for k in rmap if str(v_yes := rmap[k]).strip().lower().startswith("y"))
-                # Blend weighted rubric pass rate with continuous judge score if provided
-                cont = item.get("score")
-                if cont is not None:
+                # Weighted rubric pass rate, averaged with the judge's own score only if it was asked for one
+                if own is not None:
                     try:
-                        s = 0.5 * w_sum + 0.5 * max(0.0, min(1.0, float(cont)))
+                        s = 0.5 * w_sum + 0.5 * max(0.0, min(1.0, float(own)))
                     except (TypeError, ValueError):
                         s = w_sum
                 else:
                     s = w_sum
             else:
                 try:
-                    s = max(0.0, min(1.0, float(item.get("score", 0.5))))
+                    s = max(0.0, min(1.0, float(own)))
                 except (TypeError, ValueError):
                     s = 0.5
             scores.append(max(0.0, min(1.0, float(s))))
