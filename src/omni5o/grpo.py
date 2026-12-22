@@ -69,6 +69,7 @@ class OMNI5OScriptArguments:
     rubric_update_every: int = field(default=100)
     rubric_pool_capacity: int = field(default=8)
     rubric_update_batch: int = field(default=16)
+    rubric_system_prompt_path: str = field(default="", metadata={"help": "empty = data/evolving_rubric_system_prompt.md"})
     adv_std_floor: float = field(default=0.05)
 
 
@@ -116,6 +117,7 @@ def main(script_args: OMNI5OScriptArguments, training_args: GRPOConfig, model_ar
         model=script_args.judge_model,
         backend=script_args.judge_backend,
         reasoning_effort=script_args.judge_reasoning,
+        rubric_system_prompt_path=script_args.rubric_system_prompt_path or None,
     )
     reward_funcs = build_reward_funcs(script_args, training_args.output_dir, rubric_pool, judge_client)
 

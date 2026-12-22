@@ -36,11 +36,19 @@ class TestGeminiJudge(unittest.TestCase):
             self.assertEqual(gp["contents"][0]["parts"][0]["inlineData"]["mimeType"], "audio/wav")
             self.assertEqual(gp["contents"][0]["parts"][1]["text"], "Judge this")
             self.assertEqual(gp["generationConfig"]["thinkingConfig"]["thinkingLevel"], "LOW")
+            self.assertNotIn("systemInstruction", gp)
+
+            gp_sys = client.build_gemini_payload("Judge this", [str(wav)], system_prompt="System rules")
+            self.assertEqual(gp_sys["systemInstruction"], {"parts": [{"text": "System rules"}]})
 
             op = client.build_openai_payload("Judge this", [str(wav)])
             self.assertEqual(op["model"], DEFAULT_GEMINI_MODEL)
             self.assertEqual(op["messages"][0]["content"][0]["type"], "input_audio")
             self.assertEqual(op["reasoning_effort"], "low")
+
+            op_sys = client.build_openai_payload("Judge this", [str(wav)], system_prompt="System rules")
+            self.assertEqual(op_sys["messages"][0], {"role": "system", "content": "System rules"})
+            self.assertEqual(op_sys["messages"][1]["role"], "user")
 
     def test_prompt_decoupling_no_ch2_in_factuality(self):
         client = GeminiJudgeClient(api_keys=["k1"])
@@ -106,6 +114,59 @@ class TestGeminiJudge(unittest.TestCase):
             fb_scores, fb_notes = client.score_process_batch("", "Weather?", ["c1", "c2"], intuition, SEED_RUBRICS)
         self.assertEqual(fb_scores, [0.5, 0.5])
         self.assertEqual(fb_notes, ["", ""])
+
+    def test_evolving_rubric_system_prompt_integration(self):
+        client = GeminiJudgeClient(api_keys=["k1"])
+        for heading in (
+            "Acoustic Grounding",
+            "Temporal & Sequential Reasoning",
+            "Multi-Source Disentanglement",
+            "Paralinguistic & Non-Lexical Reasoning",
+            "Non-Speech Acoustic Understanding",
+            "Counting & Quantification",
+            "Causal & Inferential Reasoning Over Audio",
+            "Cross-Modal Integration",
+        ):
+            self.assertIn(heading, client.rubric_system_prompt)
+        self.assertNotIn("positive_rubrics", client.rubric_system_prompt)
+        self.assertNotIn("negative_rubrics", client.rubric_system_prompt)
+
+        seen_calls = []
+
+        def fake_post(url, payload, headers):
+            seen_calls.append(payload)
+            txt = payload["contents"][0]["parts"][0]["text"]
+            if "prune_ids" in txt:
+                return {"candidates": [{"content": {"parts": [{"text": "{\"diagnoses\": [], \"add_rubrics\": [], \"prune_ids\": []}"}]}}]}
+            if "verdicts" in txt:
+                return {"candidates": [{"content": {"parts": [{"text": "{\"verdicts\": [{\"id\": \"C1\", \"rubrics\": {\"R1\": \"Yes\"}, \"score\": 0.9, \"note\": \"ok\"}]}"}]}}]}
+            return {"candidates": [{"content": {"parts": [{"text": "{\"scores\": [0.9]}"}]}}]}
+
+        hc = {"question": "Q?", "gt": "A", "pred": "B", "correct": False, "s_proc": 0.2, "think": "t", "z_all": "z", "z_focus": "zf"}
+        with patch.object(client, "_post_json", side_effect=fake_post):
+            client.synthesize_rubric_update([hc], SEED_RUBRICS)
+            client.score_process_batch("", "Q?", ["<think>t</think><answer>A</answer>"], {}, SEED_RUBRICS)
+            client.score_factuality_batch("missing.wav", "Q?", ["<think>t</think><answer>A</answer>"])
+
+        self.assertIn("systemInstruction", seen_calls[0])
+        self.assertEqual(seen_calls[0]["systemInstruction"]["parts"][0]["text"], client.rubric_system_prompt)
+        self.assertNotIn("systemInstruction", seen_calls[1])
+        self.assertNotIn("systemInstruction", seen_calls[2])
+
+        client_oai = GeminiJudgeClient(backend="openai", api_keys=["k1"])
+        seen_oai = []
+
+        def fake_oai(url, payload, headers):
+            seen_oai.append(payload)
+            return {"choices": [{"message": {"content": "{\"diagnoses\": [], \"add_rubrics\": [], \"prune_ids\": []}"}}]}
+
+        with patch.object(client_oai, "_post_json", side_effect=fake_oai):
+            client_oai.synthesize_rubric_update([hc], SEED_RUBRICS)
+        self.assertEqual(seen_oai[0]["messages"][0]["role"], "system")
+        self.assertEqual(seen_oai[0]["messages"][0]["content"], client_oai.rubric_system_prompt)
+
+        with self.assertRaises(FileNotFoundError):
+            GeminiJudgeClient(api_keys=["k1"], rubric_system_prompt_path="/nonexistent/evolving_rubric_system_prompt.md")
 
 
 if __name__ == "__main__":

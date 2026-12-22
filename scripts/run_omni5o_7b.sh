@@ -36,6 +36,7 @@ export SAVE_STEPS="${SAVE_STEPS:-100}"
 export RUBRIC_UPDATE_EVERY="${RUBRIC_UPDATE_EVERY:-100}"
 export RUBRIC_POOL_CAPACITY="${RUBRIC_POOL_CAPACITY:-8}"
 export RUBRIC_UPDATE_BATCH="${RUBRIC_UPDATE_BATCH:-16}"
+export EVOLVING_SYSTEM_PROMPT_PATH="${EVOLVING_SYSTEM_PROMPT_PATH:-$WORK_DIR/data/evolving_rubric_system_prompt.md}"
 
 export BOTTLENECK_LAYER="${BOTTLENECK_LAYER:--1}"   # -1 = auto round(N/3): 9 for 28L 7B
 export QK_LAYERS="${QK_LAYERS:-}"                   # empty = auto [7,9,19] for 28L 7B
@@ -157,6 +158,7 @@ CMD=(
   --rubric_update_every "$RUBRIC_UPDATE_EVERY"
   --rubric_pool_capacity "$RUBRIC_POOL_CAPACITY"
   --rubric_update_batch "$RUBRIC_UPDATE_BATCH"
+  --rubric_system_prompt_path "$EVOLVING_SYSTEM_PROMPT_PATH"
   --adv_std_floor "${ADV_STD_FLOOR:-0.05}"
 )
 

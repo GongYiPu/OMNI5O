@@ -46,6 +46,8 @@ class TestLaunchAndCompile(unittest.TestCase):
         self.assertIn("--judge_reasoning low", cmd)
         self.assertIn("--decoupled_lambda 0.3", cmd)
         self.assertIn("--rubric_update_every 100", cmd)
+        self.assertIn("--rubric_system_prompt_path", cmd)
+        self.assertIn("data/evolving_rubric_system_prompt.md", cmd)
         self.assertIn("--beta 0.02", cmd)
         self.assertIn("omni5o_judge", cmd)
 

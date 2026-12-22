@@ -29,6 +29,25 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 DEFAULT_GEMINI_MODEL = "gemini-3.1-pro-preview"
+DEFAULT_EVOLVING_SYSTEM_PROMPT_PATH = Path(__file__).resolve().parents[2] / "data" / "evolving_rubric_system_prompt.md"
+
+
+def load_evolving_rubric_system_prompt(path: Optional[str] = None) -> str:
+    """Load the AudioRubrics-aligned evolving rubric system prompt markdown."""
+    env_path = os.environ.get("EVOLVING_SYSTEM_PROMPT_PATH", "").strip()
+    if path:
+        target = Path(path)
+        if not target.is_file():
+            raise FileNotFoundError(f"Evolving rubric system prompt not found: {target}")
+        return target.read_text(encoding="utf-8").strip()
+    if env_path:
+        target = Path(env_path)
+        if not target.is_file():
+            raise FileNotFoundError(f"EVOLVING_SYSTEM_PROMPT_PATH not found: {target}")
+        return target.read_text(encoding="utf-8").strip()
+    if DEFAULT_EVOLVING_SYSTEM_PROMPT_PATH.is_file():
+        return DEFAULT_EVOLVING_SYSTEM_PROMPT_PATH.read_text(encoding="utf-8").strip()
+    return ""
 
 INTUITION_READOUT_GUIDE = (
     "[How to Read Student Internal Perceptual Readouts]:\n"
@@ -117,6 +136,7 @@ class GeminiJudgeClient:
         reasoning_effort: Optional[str] = None,
         timeout: int = 90,
         max_retries: int = 4,
+        rubric_system_prompt_path: Optional[str] = None,
     ):
         self.model = model or os.environ.get("JUDGE_MODEL") or DEFAULT_GEMINI_MODEL
         self.backend = (backend or os.environ.get("JUDGE_BACKEND") or "gemini").lower()
@@ -137,12 +157,18 @@ class GeminiJudgeClient:
         ).rstrip("/")
         self.timeout = int(timeout)
         self.max_retries = int(max_retries)
+        self.rubric_system_prompt = load_evolving_rubric_system_prompt(rubric_system_prompt_path)
 
     def _next_key(self) -> str:
         with self._key_lock:
             return next(self._key_cycle)
 
-    def build_gemini_payload(self, prompt_text: str, audio_paths: Sequence[str] = ()) -> Dict[str, Any]:
+    def build_gemini_payload(
+        self,
+        prompt_text: str,
+        audio_paths: Sequence[str] = (),
+        system_prompt: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Build native Google GenAI `generateContent` JSON payload with inline WAV bytes."""
         parts: List[Dict[str, Any]] = []
         for ap in audio_paths:
@@ -159,12 +185,21 @@ class GeminiJudgeClient:
                 budgets = {"low": 1024, "medium": 4096, "high": 8192}
                 if eff in budgets:
                     gen_cfg["thinkingConfig"] = {"thinkingBudget": budgets[eff]}
-        return {
+        payload: Dict[str, Any] = {
             "contents": [{"role": "user", "parts": parts}],
             "generationConfig": gen_cfg,
         }
+        sys_txt = (system_prompt or "").strip()
+        if sys_txt:
+            payload["systemInstruction"] = {"parts": [{"text": sys_txt}]}
+        return payload
 
-    def build_openai_payload(self, prompt_text: str, audio_paths: Sequence[str] = ()) -> Dict[str, Any]:
+    def build_openai_payload(
+        self,
+        prompt_text: str,
+        audio_paths: Sequence[str] = (),
+        system_prompt: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Build OpenAI-compatible chat completions payload with `input_audio` WAV."""
         content: List[Dict[str, Any]] = []
         for ap in audio_paths:
@@ -173,10 +208,15 @@ class GeminiJudgeClient:
                 fmt = mime.split("/")[-1]
                 content.append({"type": "input_audio", "input_audio": {"data": b64, "format": fmt}})
         content.append({"type": "text", "text": prompt_text})
+        messages: List[Dict[str, Any]] = []
+        sys_txt = (system_prompt or "").strip()
+        if sys_txt:
+            messages.append({"role": "system", "content": sys_txt})
+        messages.append({"role": "user", "content": content})
         payload: Dict[str, Any] = {
             "model": self.model,
             "temperature": 0,
-            "messages": [{"role": "user", "content": content}],
+            "messages": messages,
         }
         eff = (self.reasoning_effort or "").strip().lower()
         if eff:
@@ -189,18 +229,23 @@ class GeminiJudgeClient:
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-    def _call_json(self, prompt_text: str, audio_paths: Sequence[str] = ()) -> Optional[Dict[str, Any]]:
+    def _call_json(
+        self,
+        prompt_text: str,
+        audio_paths: Sequence[str] = (),
+        system_prompt: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
         for attempt in range(self.max_retries):
             key = self._next_key()
             try:
                 if self.backend == "openai":
                     url = f"{self.base_url}/chat/completions"
-                    payload = self.build_openai_payload(prompt_text, audio_paths)
+                    payload = self.build_openai_payload(prompt_text, audio_paths, system_prompt=system_prompt)
                     data = self._post_json(url, payload, {"Authorization": f"Bearer {key}"})
                     txt = data["choices"][0]["message"]["content"]
                 else:
                     url = f"{self.base_url}/models/{self.model}:generateContent?key={key}"
-                    payload = self.build_gemini_payload(prompt_text, audio_paths)
+                    payload = self.build_gemini_payload(prompt_text, audio_paths, system_prompt=system_prompt)
                     data = self._post_json(url, payload, {})
                     txt = data["candidates"][0]["content"]["parts"][0]["text"]
                 parsed = _parse_json_safe(txt)
@@ -374,7 +419,9 @@ class GeminiJudgeClient:
             "Analyze these recent hard training cases (failures or suspected lucky prior guesses) where we give you "
             "the Ground Truth AND the student's internal Layer-L_mid perceptual readouts.\n"
             "Diagnose whether each case reflects: perception_blindness, acoustic_hallucination, attention_drift, "
-            "or lucky_prior_guess.\n"
+            "or lucky_prior_guess, scanning the 8 audio-reasoning dimensions in your system instructions (acoustic "
+            "grounding, temporal/sequential reasoning, multi-source disentanglement, paralinguistic cues, non-speech "
+            "acoustics, counting, causal inference, cross-modal integration).\n"
             f"Then propose AT MOST {max_add} concise, non-redundant new rubric criteria to add to the pool, and AT MOST "
             f"{max_prune} non-seed rubric IDs (never prune R1 or R2) to retire.\n"
             "Use the L_mid readouts ONLY to diagnose why a case failed. Phrase every new criterion in terms of the "
@@ -401,4 +448,4 @@ class GeminiJudgeClient:
         prompt = self.build_rubric_update_prompt(hard_cases, current_rubrics, max_add=max_add, max_prune=max_prune)
         # Attach up to 2 representative audio files when available locally on disk
         audios = [hc["audio_path"] for hc in hard_cases[:2] if hc.get("audio_path") and Path(hc["audio_path"]).is_file()]
-        return self._call_json(prompt, audio_paths=audios)
+        return self._call_json(prompt, audio_paths=audios, system_prompt=self.rubric_system_prompt or None)
