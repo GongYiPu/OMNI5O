@@ -45,6 +45,7 @@ class TestLaunchAndCompile(unittest.TestCase):
         self.assertIn("--judge_model gemini-3.1-pro-preview", cmd)
         self.assertIn("--judge_reasoning low", cmd)
         self.assertIn("--decoupled_lambda 0.3", cmd)
+        self.assertIn("--use_judge_overall false", cmd)
         self.assertIn("--rubric_top_k 5", cmd)
         self.assertIn("--rubric_max_new 3", cmd)
         self.assertIn("--rubric_system_prompt_path", cmd)
@@ -99,6 +100,7 @@ class TestLaunchAndCompile(unittest.TestCase):
         args = OMNI5OScriptArguments()
         self.assertEqual(args.judge_model, "gemini-3.1-pro-preview")
         self.assertEqual(args.decoupled_lambda, 0.3)
+        self.assertFalse(args.use_judge_overall)
         self.assertEqual((args.rubric_top_k, args.rubric_max_new), (5, 3))
         self.assertIn("omni5o_judge", REWARD_FUNCS_REGISTRY)
 

@@ -43,7 +43,7 @@
 1. **中层音频瓶颈自述重建（[bottleneck.py](src/omni5o/bottleneck.py)）**
    - 一次早停 prompt 前向抽取 $\mathbf{H}_A^{(L_{\text{mid}})}$ 与 Top-35% QK 聚焦帧（剔除前 2 个 sink 帧），通过冻结 `ref_model` prefill-only 钩子解码 `z_all`、`z_focus` 与按需语音探针 `z_speech`。
 2. **方法 3A：打分期职责解耦（[gemini_judge.py](src/omni5o/gemini_judge.py) & [reward.py](src/omni5o/reward.py)）**
-   - Factuality 通道与 Process/Grounding 通道严格分离；盲测打分不暴露真值；`(z_all, z_focus, [z_speech])` 仅作参考信息。
+   - Factuality 通道与 Process/Grounding 通道严格分离；盲测打分不暴露真值；`(z_all, z_focus, [z_speech])` 仅作参考信息；`s_proc` 只由 Rubric 的 Yes/No 加权通过率计算，不掺入 Judge 自己给的整体分。
 3. **方法 3B：逐题独立演化 `QuestionRubricStore`（[rubric_pool.py](src/omni5o/rubric_pool.py)）**
    - 每道题从 4 条静态基准 Rubric（`R1–R4`）起步，每次访问按 `RUBRIC_MAX_NEW=3` 增补、按判别方差选 `RUBRIC_TOP_K=5`；
    - 通过 `fcntl` 文件锁跨卡共享 `question_rubrics.jsonl`，若想从头重跑请更换 `RUN_NAME`；日志中 `omni5o/score_failed` 接近 1 表示 Judge 已停止返回有效评分。
@@ -64,7 +64,9 @@
 
 ## 快速启动（`slow-version`）
 
-默认参数：`BETA=0.02`、`RUBRIC_TOP_K=5`、`RUBRIC_MAX_NEW=3`、`num_generations=8`、`grad_accum=2`、`max_completion_length=500`、`RUN_NAME=omni5o_7b_slow_gemini31_400_seed42`。
+默认参数：`BETA=0.02`、`RUBRIC_TOP_K=5`、`RUBRIC_MAX_NEW=3`、`num_generations=8`、`grad_accum=2`、`max_completion_length=500`、`RUN_NAME=omni5o_7b_slow_gemini31_400_seed42`、`USE_JUDGE_OVERALL=false`。
+
+`USE_JUDGE_OVERALL=true` 恢复旧的 `s_proc` 算法（Rubric 通过率与 Judge 整体分各占一半），仅用于对照；对照时请另设 `RUN_NAME`，否则两次运行会写进同一个目录。
 
 ```bash
 cd /path/to/OMNI5O
