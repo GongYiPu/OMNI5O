@@ -36,6 +36,7 @@ export MAX_STEPS="${MAX_STEPS:-400}"
 export SAVE_STEPS="${SAVE_STEPS:-100}"
 export RUBRIC_TOP_K="${RUBRIC_TOP_K:-5}"       # rubrics per question that count in the reward
 export RUBRIC_MAX_NEW="${RUBRIC_MAX_NEW:-3}"   # new rubrics proposed per question per visit
+export EVOLVING_SYSTEM_PROMPT_PATH="${EVOLVING_SYSTEM_PROMPT_PATH:-$WORK_DIR/data/evolving_rubric_system_prompt.md}"
 
 export BOTTLENECK_LAYER="${BOTTLENECK_LAYER:--1}"   # -1 = auto round(N/3): 9 for 28L 7B
 export QK_LAYERS="${QK_LAYERS:-}"                   # empty = auto [7,9,19] for 28L 7B
@@ -158,6 +159,7 @@ CMD=(
   --question_rubrics_path "$QUESTION_RUBRICS_PATH"
   --rubric_top_k "$RUBRIC_TOP_K"
   --rubric_max_new "$RUBRIC_MAX_NEW"
+  --rubric_system_prompt_path "$EVOLVING_SYSTEM_PROMPT_PATH"
   --adv_std_floor "${ADV_STD_FLOOR:-0.05}"
 )
 

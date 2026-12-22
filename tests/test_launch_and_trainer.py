@@ -47,6 +47,8 @@ class TestLaunchAndCompile(unittest.TestCase):
         self.assertIn("--decoupled_lambda 0.3", cmd)
         self.assertIn("--rubric_top_k 5", cmd)
         self.assertIn("--rubric_max_new 3", cmd)
+        self.assertIn("--rubric_system_prompt_path", cmd)
+        self.assertIn("data/evolving_rubric_system_prompt.md", cmd)
         self.assertIn("omni5o_7b_slow_gemini31_400_seed42/question_rubrics.jsonl", cmd)
         self.assertIn("--beta 0.01", cmd)
         self.assertIn("--audio_segments 3", cmd)
