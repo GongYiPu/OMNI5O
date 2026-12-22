@@ -146,7 +146,7 @@ def select_discriminative(
 def process_scores(
     rubrics: Sequence[Dict[str, Any]], passes: Dict[str, List[bool]], overall: Sequence[Optional[float]]
 ) -> List[float]:
-    """Per answer: mean of the weighted rubric pass rate and the judge's own score, or whichever exists."""
+    """Per answer: weighted rubric pass rate, averaged with the judge's own score only if it was asked for one."""
     graded = [r for r in rubrics if r["id"] in passes]
     total = sum(float(r["weight"]) for r in graded)
     scores = []

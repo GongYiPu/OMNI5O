@@ -54,7 +54,9 @@
 
 ## 快速启动（`spacetime-pid`）
 
-默认参数：`BETA=0.01`、`AUDIO_SEGMENTS=3`、`RUBRIC_TOP_K=5`、`RUBRIC_MAX_NEW=3`。
+默认参数：`BETA=0.01`、`AUDIO_SEGMENTS=3`、`RUBRIC_TOP_K=5`、`RUBRIC_MAX_NEW=3`、`USE_JUDGE_OVERALL=false`。
+
+`s_proc` 只由 Rubric 的 Yes/No 加权通过率计算，不掺入 Judge 自己给的整体分。`USE_JUDGE_OVERALL=true` 恢复旧的 `s_proc` 算法（Rubric 通过率与 Judge 整体分各占一半），仅用于对照；对照时请另设 `RUN_NAME`，否则两次运行会写进同一个目录。
 
 ```bash
 cd /path/to/OMNI5O

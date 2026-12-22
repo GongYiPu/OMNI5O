@@ -11,6 +11,8 @@ Implements Method 3A strict scoring-time decoupling:
     (zero Ch2 caption contamination, preserving ~0.93+ factual accuracy).
   - Process/Grounding head (`grade_process_batch`): sees raw audio + <think> +
     Ch2 `(z_all, z_focus, [z_speech])` + the question's own rubrics, but no ground truth.
+    It answers Yes/No per rubric, and the process score comes from those answers alone;
+    `use_judge_overall=True` also asks for an overall 0-1 score and averages it in.
 Method 3B (`propose_rubrics`) also sees the ground truth, and only writes new rubrics.
 """
 from __future__ import annotations
@@ -226,6 +228,7 @@ class GeminiJudgeClient:
         timeout: int = 90,
         max_retries: int = 4,
         rubric_system_prompt_path: Optional[str] = None,
+        use_judge_overall: bool = False,
     ):
         self.model = model or os.environ.get("JUDGE_MODEL") or DEFAULT_GEMINI_MODEL
         self.backend = (backend or os.environ.get("JUDGE_BACKEND") or "gemini").lower()
@@ -246,6 +249,7 @@ class GeminiJudgeClient:
         ).rstrip("/")
         self.timeout = int(timeout)
         self.max_retries = int(max_retries)
+        self.use_judge_overall = bool(use_judge_overall)
         self.rubric_system_prompt = load_evolving_rubric_system_prompt(rubric_system_prompt_path)
 
     def _next_key(self) -> str:
@@ -395,6 +399,9 @@ class GeminiJudgeClient:
             f"- {r['id']} ({r.get('title', '')}, w={float(r.get('weight', 0.0)):.2f}): {r['criterion']}"
             for r in rubrics
         )
+        ask, own_score = "binary Yes/No for every rubric ID", ""
+        if self.use_judge_overall:
+            ask, own_score = "binary Yes/No per rubric ID and a process grounding score in [0.0, 1.0]", "\"score\": float, "
         return (
             "You are an expert multimodal grounding and process-rubric judge. Listen to the attached original audio and "
             f"grade EACH candidate C1..C{len(completions)} against the dynamic rubrics. The student's question-free L_mid "
@@ -412,9 +419,10 @@ class GeminiJudgeClient:
             f"{_readout_block(intuition)}\n\n"
             f"[Active Dynamic Rubrics]:\n{rubric_lines}\n\n"
             f"[Candidate Rollouts]:\n{_candidate_block(completions)}\n\n"
-            "For each candidate, return binary Yes/No per rubric ID and a process grounding score in [0.0, 1.0].\n"
+            f"For each candidate, return {ask}.\n"
             "Return strict JSON (no fences):\n"
-            "{\"verdicts\": [{\"id\": \"C1\", \"rubrics\": {\"R1\": \"Yes|No\", ...}, \"score\": float, \"note\": \"<short>\"}, ...]}"
+            "{\"verdicts\": [{\"id\": \"C1\", \"rubrics\": {\"R1\": \"Yes|No\", ...}, "
+            f"{own_score}\"note\": \"<short>\"}}, ...]}}"
         )
 
     def grade_process_batch(
@@ -428,7 +436,8 @@ class GeminiJudgeClient:
         """Grade every candidate on every rubric in one call.
 
         Returns (passes, overall, notes): passes[rubric_id][i] is candidate i's Yes/No and overall[i]
-        is the judge's own grounding score (None if missing). Returns None if the reply is unusable.
+        is the judge's own grounding score (None if missing, and always None unless use_judge_overall).
+        Returns None if the reply is unusable.
         """
         n = len(completions)
         prompt = self.build_process_prompt(question, completions, intuition, rubrics)
@@ -443,7 +452,7 @@ class GeminiJudgeClient:
         marks = [_rubric_marks(v.get("rubrics")) for v in verdicts]
         # A rubric counts only if the judge graded every candidate on it.
         passes = {r["id"]: [m[r["id"]] for m in marks] for r in rubrics if all(r["id"] in m for m in marks)}
-        overall = [_unit_score(v.get("score")) for v in verdicts]
+        overall = [_unit_score(v.get("score")) if self.use_judge_overall else None for v in verdicts]
         if not passes and all(s is None for s in overall):
             return None
         return passes, overall, [str(v.get("note") or "")[:160] for v in verdicts]

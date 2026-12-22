@@ -14,7 +14,7 @@ from omni5o.gemini_judge import (
     _parse_json_safe,
     combine_decoupled_scores,
 )
-from omni5o.rubric_pool import SEED_RUBRICS
+from omni5o.rubric_pool import SEED_RUBRICS, QuestionRubricStore
 
 
 class TestGeminiJudge(unittest.TestCase):
@@ -222,12 +222,31 @@ class TestGeminiJudge(unittest.TestCase):
         with patch.object(client, "_call_json", return_value=reply):
             passes, overall, notes = client.grade_process_batch("", "Weather?", ["c1", "c2"], {}, SEED_RUBRICS)
         self.assertEqual(passes, {"R1": [True, False], "R2": [True, False]})
-        self.assertEqual(overall, [0.9, 0.1])
+        self.assertEqual(overall, [None, None])  # the judge's own scores are ignored
         self.assertEqual(notes, ["grounded", "guess"])
 
-        for bad in (None, {"verdicts": reply["verdicts"][:1]}, {"verdicts": ["C1", "C2"]}, {"verdicts": [{}, {}]}):
+        no_rubrics = {"verdicts": [{"id": "C1", "score": 0.9}, {"id": "C2", "score": 0.1}]}
+        for bad in (None, {"verdicts": reply["verdicts"][:1]}, {"verdicts": ["C1", "C2"]}, {"verdicts": [{}, {}]}, no_rubrics):
             with patch.object(client, "_call_json", return_value=bad):
                 self.assertIsNone(client.grade_process_batch("", "Weather?", ["c1", "c2"], {}, SEED_RUBRICS))
+
+    def test_process_score_comes_from_rubrics_unless_overall_is_asked_for(self):
+        # The judge's own scores contradict its Yes/No answers on purpose
+        reply = {
+            "verdicts": [
+                {"id": "C1", "rubrics": dict.fromkeys(("R1", "R2", "R3", "R4"), "Yes"), "score": 0.0},
+                {"id": "C2", "rubrics": dict.fromkeys(("R1", "R2", "R3", "R4"), "No"), "score": 1.0},
+            ]
+        }
+        for use_overall, want in ((False, [1.0, 0.0]), (True, [0.5, 0.5])):
+            client = GeminiJudgeClient(api_keys=["k1"], use_judge_overall=use_overall)
+            prompt = client.build_process_prompt("Weather?", ["c1", "c2"], {}, SEED_RUBRICS)
+            self.assertEqual("process grounding score" in prompt, use_overall)
+            self.assertEqual("\"score\": float" in prompt, use_overall)
+            with tempfile.TemporaryDirectory() as td, patch.object(client, "_call_json", return_value=reply):
+                store = QuestionRubricStore(str(Path(td) / "question_rubrics.jsonl"))
+                out = store.evolve_and_score(client, "q1", "Weather?", "", "A", ["c1", "c2"], [True, False], {})
+            self.assertEqual(out["scores"], want)
 
     def test_dropped_connection_does_not_stop_training(self):
         client = GeminiJudgeClient(api_keys=["k1"], max_retries=2)
