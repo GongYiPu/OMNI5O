@@ -1,12 +1,19 @@
+import contextlib
+import io
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from omni5o import bottleneck
 from omni5o.bottleneck import (
+    _carrier_image_sizes,
+    _make_blank_images,
     compute_modality_shares,
     compute_temporal_focus_mask,
+    decode_intuition_from_bottleneck,
     merge_kept_spans,
     register_prefill_bottleneck_hook,
     resolve_layers,
@@ -21,6 +28,14 @@ try:
     HAS_TORCH = True
 except ImportError:
     HAS_TORCH = False
+
+try:
+    from transformers.models.qwen2_vl.image_processing_qwen2_vl import Qwen2VLImageProcessor
+    from transformers.models.qwen2_vl.video_processing_qwen2_vl import Qwen2VLVideoProcessor
+
+    HAS_PROCESSORS = HAS_TORCH
+except ImportError:
+    HAS_PROCESSORS = False
 
 
 class TestBottleneck(unittest.TestCase):
@@ -81,6 +96,49 @@ class TestBottleneck(unittest.TestCase):
         av, aa = compute_modality_shares([(q_layer, k_layer)], [0, 1], [2, 3], [4])
         self.assertGreater(av, 0.9)
         self.assertAlmostEqual(av + aa, 1.0, places=4)
+
+    def test_carrier_images_follow_the_students_grid(self):
+        # 8 video frames are 4 time blocks of 16 x 16 patches: 4 blank images, not 8
+        self.assertEqual(_carrier_image_sizes([[4, 16, 16]], 14), [(224, 224)] * 4)
+        # images keep their own sizes, width first
+        self.assertEqual(_carrier_image_sizes([[1, 16, 24], [1, 8, 8]], 14), [(336, 224), (112, 112)])
+        self.assertEqual(_carrier_image_sizes(None, 14), [])
+
+    @unittest.skipUnless(HAS_PROCESSORS, "Qwen2-VL processors required")
+    def test_carrier_has_as_many_visual_tokens_as_the_video(self):
+        video_processor, image_processor = Qwen2VLVideoProcessor(), Qwen2VLImageProcessor()
+        for n_frames in (4, 8, 16):
+            video = torch.zeros(n_frames, 3, 224, 336)
+            grid = video_processor(videos=[video], do_resize=False, return_tensors="pt")["video_grid_thw"]
+            blanks = _make_blank_images(_carrier_image_sizes(grid, image_processor.patch_size))
+            carrier = image_processor(images=blanks, do_resize=False, return_tensors="pt")["image_grid_thw"]
+            self.assertEqual(int(carrier.prod(-1).sum()), int(grid.prod(-1).sum()))
+
+    @unittest.skipUnless(HAS_TORCH, "PyTorch required")
+    def test_video_readouts_are_kept_and_a_failure_is_reported(self):
+        def decode(*_args, blank_images, h_vis_mid, **_kwargs):
+            tokens = sum(w * h // 28**2 for w, h in (im.size for im in blank_images))
+            if tokens != h_vis_mid.shape[0]:
+                raise RuntimeError(f"{tokens} != {h_vis_mid.shape[0]}")
+            return "a door closes"
+
+        def read(n_blank):
+            state = dict(
+                l_mid=9, l_qk=[7, 9, 19], h_vis_mid=torch.zeros(256, 4), carrier_sizes=[(224, 224)] * n_blank,
+                frame_slices=[(64 * i, 64 * (i + 1), 0.25) for i in range(4)],
+            )
+            with mock.patch.object(bottleneck, "decode_multimodal_bottleneck", decode), \
+                    contextlib.redirect_stdout(io.StringIO()) as printed:
+                return decode_intuition_from_bottleneck(None, None, state), printed.getvalue()
+
+        res, printed = read(n_blank=4)
+        self.assertEqual(res["z_v"], "a door closes")
+        self.assertEqual([f["frame"] for f in res["visual_timeline"]], [1, 2, 3, 4])
+        self.assertEqual(printed, "")
+
+        res, printed = read(n_blank=8)
+        self.assertEqual((res["z_v"], res["visual_timeline"]), ("", []))
+        self.assertIn("visual readout failed", printed)
 
     @unittest.skipUnless(HAS_TORCH, "PyTorch required for forward pre-hook test")
     def test_prefill_only_hook_never_mutates_decode(self):
