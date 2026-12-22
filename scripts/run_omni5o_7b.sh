@@ -47,6 +47,7 @@ export AUDIO_SEGMENTS="${AUDIO_SEGMENTS:-3}"
 export DECOUPLED_LAMBDA="${DECOUPLED_LAMBDA:-0.3}"
 export OMNI5O_WEIGHT="${OMNI5O_WEIGHT:-0.3}"
 export USE_JUDGE_FACTUALITY="${USE_JUDGE_FACTUALITY:-false}"
+export USE_JUDGE_OVERALL="${USE_JUDGE_OVERALL:-false}"   # false = s_proc from rubric Yes/No only; true = old mean with the judge's own 0-1 score
 export JUDGE_WORKERS="${JUDGE_WORKERS:-8}"
 
 # Matched to AudioRubrics 7B (run_evolve_overthink.sh)
@@ -156,6 +157,7 @@ CMD=(
   --judge_workers "$JUDGE_WORKERS"
   --decoupled_lambda "$DECOUPLED_LAMBDA"
   --use_judge_factuality "$USE_JUDGE_FACTUALITY"
+  --use_judge_overall "$USE_JUDGE_OVERALL"
   --question_rubrics_path "$QUESTION_RUBRICS_PATH"
   --rubric_top_k "$RUBRIC_TOP_K"
   --rubric_max_new "$RUBRIC_MAX_NEW"

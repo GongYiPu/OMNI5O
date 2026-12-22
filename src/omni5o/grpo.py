@@ -66,6 +66,7 @@ class OMNI5OScriptArguments:
     judge_workers: int = field(default=8)
     decoupled_lambda: float = field(default=0.3)
     use_judge_factuality: bool = field(default=False)
+    use_judge_overall: bool = field(default=False, metadata={"help": "s_proc: also average in the judge's own 0-1 score"})
     question_rubrics_path: str = field(default="", metadata={"help": "empty = <output_dir>/question_rubrics.jsonl"})
     rubric_top_k: int = field(default=5, metadata={"help": "Max rubrics per question that count in the reward"})
     rubric_max_new: int = field(default=3, metadata={"help": "Max new rubrics proposed per question per visit"})
@@ -121,6 +122,7 @@ def main(script_args: OMNI5OScriptArguments, training_args: GRPOConfig, model_ar
         backend=script_args.judge_backend,
         reasoning_effort=script_args.judge_reasoning,
         rubric_system_prompt_path=script_args.rubric_system_prompt_path or None,
+        use_judge_overall=script_args.use_judge_overall,
     )
     reward_funcs = build_reward_funcs(script_args, training_args.output_dir, rubric_store, judge_client)
 
