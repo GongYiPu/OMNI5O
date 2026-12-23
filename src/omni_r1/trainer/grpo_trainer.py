@@ -64,6 +64,7 @@ from trl.trainer.grpo_config import GRPOConfig
 
 from omni_r1.debug_utils import wait_for_debugger_if_rank0
 from omni_r1.omni_inputs import process_prompt, unpack_media
+from omni_r1.bottleneck import decode_intuition_from_bottleneck, extract_student_bottleneck_inputs
 from omni_r1.evidence import (
     QKRecorder, StopForward, audio_token_counts, build_token_meta, question_positions, rollout_cards,
 )
@@ -575,6 +576,26 @@ class Qwen2VLGRPOTrainer(Trainer):
         if self.policy_evidence:
             print(f"[policy-evidence] E = A_mm·A_mr (r = question + reasoning), "
                   f"layers={self.policy_evidence_layers}, norm={self.policy_evidence_norm}")
+
+        # Spacetime PID mid-layer latent readouts (Paradigm I): decoded on frozen ref_model
+        # and passed as reference-only context to the rubric judge.
+        self.use_spacetime_pid = bool(getattr(script_args, "use_spacetime_pid", False))
+        b_layer = int(getattr(script_args, "bottleneck_layer", -1))
+        self.spacetime_pid_l_mid = None if b_layer < 0 else b_layer
+        qk_str = str(getattr(script_args, "qk_layers", "") or "").strip()
+        self.spacetime_pid_l_qk = [int(x) for x in qk_str.split(",") if x.strip()] if qk_str else None
+        self.spacetime_pid_keep_frac = float(getattr(script_args, "focus_keep_frac", 0.35))
+        self.spacetime_pid_k_sink = int(getattr(script_args, "k_sink", 2))
+        self.spacetime_pid_speech_probe = bool(getattr(script_args, "speech_probe_enabled", True))
+        self.spacetime_pid_max_tokens = int(getattr(script_args, "bottleneck_max_tokens", 40))
+        self.spacetime_pid_audio_segments = int(getattr(script_args, "audio_segments", 3))
+        if self.use_spacetime_pid:
+            print(
+                f"[spacetime-pid] enabled: l_mid={self.spacetime_pid_l_mid}, "
+                f"l_qk={self.spacetime_pid_l_qk}, keep_frac={self.spacetime_pid_keep_frac}, "
+                f"k_sink={self.spacetime_pid_k_sink}, audio_segments={self.spacetime_pid_audio_segments}, "
+                f"speech_probe={self.spacetime_pid_speech_probe}, max_tokens={self.spacetime_pid_max_tokens}"
+            )
 
         # Audio-SR1: stage-2 text-only rollout config
         self.use_sr1 = bool(getattr(script_args, "use_sr1", False))
@@ -1752,6 +1773,10 @@ class Qwen2VLGRPOTrainer(Trainer):
 
         # Generate completions
         device = self.accelerator.device
+        bottleneck_state = None
+        want_spacetime_pid = self.use_spacetime_pid and len(inputs) == 1 and (
+            len(audio_inputs) == 1 or len(image_inputs) >= 1 or len(video_inputs) == 1
+        )
 
         with unwrap_model_for_generation(
             model, self.accelerator, gather_deepspeed3_params=True
@@ -1788,6 +1813,61 @@ class Qwen2VLGRPOTrainer(Trainer):
                     torch.cat([prompt_mask, completion_mask.to(prompt_mask.dtype)], dim=1),
                     prompt_inputs, prompt_length, completion_mask, inputs, data_process_kwargs[0],
                 )
+
+            if want_spacetime_pid:
+                was_tr = unwrapped_model.training
+                unwrapped_model.eval()
+                try:
+                    bottleneck_state = extract_student_bottleneck_inputs(
+                        unwrapped_model,
+                        self.processing_class,
+                        prompt_inputs,
+                        str(inputs[0].get("problem", "")),
+                        l_mid=self.spacetime_pid_l_mid,
+                        l_qk=self.spacetime_pid_l_qk,
+                        keep_frac=self.spacetime_pid_keep_frac,
+                        k_sink=self.spacetime_pid_k_sink,
+                        audio_segments=self.spacetime_pid_audio_segments,
+                    )
+                finally:
+                    if was_tr:
+                        unwrapped_model.train()
+
+        # Decode spacetime-pid readouts on already-loaded frozen ref_model (separate ZeRO-3 gather)
+        spacetime_pid_intuition = None
+        if bottleneck_state is not None:
+            if self.ref_model is not None:
+                with unwrap_model_for_generation(
+                    self.ref_model, self.accelerator, gather_deepspeed3_params=True
+                ) as unwrapped_ref:
+                    spacetime_pid_intuition = decode_intuition_from_bottleneck(
+                        unwrapped_ref,
+                        self.processing_class,
+                        bottleneck_state,
+                        audio_wav=audio_inputs[0] if audio_inputs else None,
+                        speech_probe_enabled=self.spacetime_pid_speech_probe,
+                        max_new_tokens=self.spacetime_pid_max_tokens,
+                        audio_segments=self.spacetime_pid_audio_segments,
+                    )
+            else:
+                with unwrap_model_for_generation(
+                    model, self.accelerator, gather_deepspeed3_params=True
+                ) as unwrapped_model:
+                    was_tr = unwrapped_model.training
+                    unwrapped_model.eval()
+                    try:
+                        spacetime_pid_intuition = decode_intuition_from_bottleneck(
+                            unwrapped_model,
+                            self.processing_class,
+                            bottleneck_state,
+                            audio_wav=audio_inputs[0] if audio_inputs else None,
+                            speech_probe_enabled=self.spacetime_pid_speech_probe,
+                            max_new_tokens=self.spacetime_pid_max_tokens,
+                            audio_segments=self.spacetime_pid_audio_segments,
+                        )
+                    finally:
+                        if was_tr:
+                            unwrapped_model.train()
 
         prompt_inputs.pop("input_ids")
         prompt_inputs.pop("attention_mask")
@@ -1903,6 +1983,8 @@ class Qwen2VLGRPOTrainer(Trainer):
                 kw["stage2_completion"] = stage2_texts[j] if j < len(stage2_texts) else ""
                 if policy_cards is not None:
                     kw["policy_cards"] = policy_cards[j]
+                if spacetime_pid_intuition is not None:
+                    kw["spacetime_pid_intuition"] = spacetime_pid_intuition
 
             output_reward_func = reward_func(
                 completions=completions,
@@ -2072,6 +2154,18 @@ class Qwen2VLGRPOTrainer(Trainer):
             self._metrics.setdefault("omnibus/pool_size", []).append(len(self.omnibus.pool))
 
         # Log the metrics
+        if spacetime_pid_intuition is not None:
+            self._metrics["spacetime_pid/speech_triggered"].append(
+                1.0 if spacetime_pid_intuition.get("speech_triggered") else 0.0
+            )
+            if spacetime_pid_intuition.get("z_v") or spacetime_pid_intuition.get("visual_timeline"):
+                self._metrics["spacetime_pid/alpha_v"].append(
+                    float(spacetime_pid_intuition.get("alpha_v", 0.0))
+                )
+                self._metrics["spacetime_pid/alpha_a"].append(
+                    float(spacetime_pid_intuition.get("alpha_a", 0.0))
+                )
+
         completion_length = (
             self.accelerator.gather(completion_mask.sum(1)).float().mean().item()
         )

@@ -19,6 +19,13 @@ a frozen model with r = the question alone. Steps:
   5. offline: crops / frames / audio clips saved for the teacher (design:
      use_raw_clip); policy cards are cut from the media when they are judged.
 
+Judge evidence and the evidence prefix (v2): the local judge (Qwen3-Omni-30B-A3B-
+Thinking, omni_r1.judge_evidence) gets the same E with r = question + its own
+thinking; transfer_weights moves it onto the policy's media tokens by time / box
+overlap, and omni_r1.evidence_prefix turns both E into the policy's initial tokens.
+QKRecorder reads Qwen2.5-Omni attention ([3, B, L, d] multimodal RoPE) and
+Qwen3-Omni attention (q_norm / k_norm, interleaved cos / sin [B, L, d]) alike.
+
 Only `attention_evidence` and `QKRecorder` need torch; the rest is plain Python.
 """
 from __future__ import annotations
@@ -41,6 +48,8 @@ DEFAULT_RESOLVER = {
     "max_cards": 5,
     "sink_factor": 8.0,  # hidden-state norm > factor * median -> attention sink
 }
+
+QK_NORMS = ("block", "joint", "mutual")
 
 
 @dataclass
@@ -122,6 +131,24 @@ def audio_token_counts(feature_lengths) -> List[int]:
     return [((int(x) - 1) // 2 + 1 - 2) // 2 + 1 for x in feature_lengths]
 
 
+def qwen3_audio_spans(n_frames: int, n_window: int = 50, hop: float = 0.01) -> List[Tuple[float, float]]:
+    """(start, end) seconds of every LLM audio token of one Qwen3-Omni clip.
+
+    The AuT encoder cuts the mel frames into chunks of 2 * n_window frames (1 s) and
+    downsamples each by three stride-2 convolutions, so a full chunk gives 13 tokens
+    of 8 frames each, the last one clipped at the chunk end; the token count matches
+    the processor's _get_feat_extract_output_lengths.
+    """
+    chunk, spans = 2 * n_window, []
+    for c0 in range(0, int(n_frames), chunk):
+        size = min(chunk, int(n_frames) - c0)
+        n_tok = (((size - 1) // 2 + 1 - 1) // 2 + 1 - 1) // 2 + 1
+        for k in range(n_tok):
+            s = c0 + 8 * k
+            spans.append((round(s * hop, 6), round(min(s + 8, c0 + size) * hop, 6)))
+    return spans
+
+
 def reasoning_span(pieces: Sequence[str]) -> Tuple[int, int]:
     """[start, end) token indices of a completion's reasoning, given the decoded text
     of each of its tokens: the inside of <think> ... </think>; without </think> (a
@@ -166,34 +193,66 @@ class StopForward(Exception):
     """Raised by QKRecorder(stop_early=True) once its last layer is recorded."""
 
 
+_NOT_DECODER = ("Audio", "Vision", "Visual", "Talker", "CodePredictor", "Code2Wav", "Token2Wav", "DiT")
+
+
+def _decoder_attention(m) -> bool:
+    """Self-attention of the language model: Qwen2.5-Omni (rope_scaling in the preview
+    transformers, rope_parameters upstream) or Qwen3 (q_norm / k_norm); encoder, talker
+    and vocoder attention are skipped."""
+    return (hasattr(m, "q_proj") and getattr(m, "layer_idx", None) is not None
+            and any(hasattr(m, a) for a in ("rope_scaling", "rope_parameters", "q_norm"))
+            and not any(s in type(m).__name__ for s in _NOT_DECODER))
+
+
+def _rotate_half(x):
+    import torch
+
+    x1, x2 = x.chunk(2, dim=-1)
+    return torch.cat((-x2, x1), dim=-1)
+
+
 class QKRecorder:
     """Records post-RoPE query / key states and the residual stream of selected
     decoder layers during one forward pass of the model.
 
     Q / K are recomputed from the attention module's own inputs, so the result
-    matches the model's real attention whatever kernel (eager / sdpa / flash) runs.
-    The residual stream (decoder-layer input, before RMSNorm) keeps the massive
-    activations that identify attention-sink tokens.
+    matches the model's real attention whatever kernel (eager / sdpa / flash) runs:
+    the preview Qwen2.5-Omni applies its multimodal RoPE to cos / sin [3, B, L, d];
+    upstream Qwen2.5-Omni and Qwen3-Omni pass cos / sin already combined [B, L, d],
+    and Qwen3 normalizes Q / K per head first (q_norm / k_norm). The residual stream
+    (decoder-layer input, before RMSNorm) keeps the massive activations that identify
+    attention-sink tokens.
 
     By default batch row 0: qk[layer] = (q [H, L, d], k [H_kv, L, d]), hidden[layer]
     = [L, D]. all_rows=True keeps every row, qk[layer] = (q [B, H, L, d],
     k [B, H_kv, L, d]), and only the residual norms, norms[layer] = [B, L].
-    stop_early=True raises StopForward after the last selected layer, skipping the
+    keep_hidden: further layers whose residual stream is kept without Q / K, e.g.
+    layer 0 = the input embeddings with the media features scattered in (all_rows
+    then keeps hidden[layer] = [B, L, D] for them too).
+    stop_early=True raises StopForward after the deepest selected layer, skipping the
     rest of the network and the logits; the caller catches it.
     """
 
-    def __init__(self, model, layers: Sequence[int], all_rows: bool = False, stop_early: bool = False):
+    def __init__(self, model, layers: Sequence[int], all_rows: bool = False, stop_early: bool = False,
+                 keep_hidden: Sequence[int] = ()):
         self.layers = set(int(x) for x in layers)
+        self.keep_hidden = set(int(x) for x in keep_hidden)
         self.all_rows, self.stop_early = all_rows, stop_early
         self.qk: Dict[int, Tuple[Any, Any]] = {}
+        self.qk_raw: Dict[int, Tuple[Any, Any]] = {}
         self.hidden: Dict[int, Any] = {}
         self.norms: Dict[int, Any] = {}
-        self._mods = [m for m in model.modules()
-                      if hasattr(m, "q_proj") and hasattr(m, "rope_scaling")
-                      and getattr(m, "layer_idx", None) in self.layers]
+        attn = [m for m in model.modules() if _decoder_attention(m)]
+        self._mods = [m for m in attn if m.layer_idx in self.layers]
         if len(self._mods) != len(self.layers):
             raise ValueError(f"found {len(self._mods)} attention modules for layers {sorted(self.layers)}")
-        self._blocks = [m for m in model.modules() if any(getattr(m, "self_attn", None) is a for a in self._mods)]
+        wanted = self.layers | self.keep_hidden
+        by_id = {id(a): a.layer_idx for a in attn if a.layer_idx in wanted}
+        self._blocks = [m for m in model.modules() if id(getattr(m, "self_attn", None)) in by_id]
+        if len(self._blocks) != len(wanted):
+            raise ValueError(f"found {len(self._blocks)} decoder layers for layers {sorted(wanted)}")
+        self._last = max(wanted)
         self._handles = []
 
     def __enter__(self):
@@ -209,6 +268,7 @@ class QKRecorder:
 
     def clear(self):
         self.qk.clear()
+        self.qk_raw.clear()
         self.hidden.clear()
         self.norms.clear()
 
@@ -216,25 +276,40 @@ class QKRecorder:
         import torch
 
         hs = kwargs["hidden_states"] if "hidden_states" in kwargs else args[0]
-        cos, sin = kwargs["position_embeddings"]                  # [3, B, L, d]
-        rope = sys.modules[type(module).__module__].apply_multimodal_rotary_pos_emb
+        cos, sin = kwargs["position_embeddings"] if "position_embeddings" in kwargs else args[1]
         with torch.no_grad():
             if not self.all_rows:
-                hs, cos, sin = hs[:1], cos[:, :1], sin[:, :1]
+                hs = hs[:1]
+                cos, sin = (cos[:, :1], sin[:, :1]) if cos.dim() == 4 else (cos[:1], sin[:1])
             B, L = hs.shape[:2]
-            q = module.q_proj(hs).view(B, L, -1, module.head_dim).transpose(1, 2)
-            k = module.k_proj(hs).view(B, L, -1, module.head_dim).transpose(1, 2)
-            q, k = rope(q, k, cos, sin, module.rope_scaling["mrope_section"])
+            q = module.q_proj(hs).view(B, L, -1, module.head_dim)
+            k = module.k_proj(hs).view(B, L, -1, module.head_dim)
+            if hasattr(module, "q_norm"):                         # Qwen3: per-head RMSNorm before RoPE
+                q, k = module.q_norm(q), module.k_norm(k)
+            q, k = q.transpose(1, 2), k.transpose(1, 2)
+            q_raw, k_raw = q, k
+            if cos.dim() == 4:                                    # Qwen2.5-Omni: [3, B, L, d] sections
+                rope = sys.modules[type(module).__module__].apply_multimodal_rotary_pos_emb
+                q, k = rope(q, k, cos, sin, module.rope_scaling["mrope_section"])
+            else:                                                 # Qwen3-Omni: interleaved, [B, L, d]
+                cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
+                q, k = q * cos + _rotate_half(q) * sin, k * cos + _rotate_half(k) * sin
             self.qk[module.layer_idx] = (q, k) if self.all_rows else (q[0], k[0])
-        if self.stop_early and module.layer_idx == max(self.layers):
+            self.qk_raw[module.layer_idx] = (q_raw, k_raw) if self.all_rows else (q_raw[0], k_raw[0])
+        if self.stop_early and module.layer_idx == self._last:
             raise StopForward
 
     def _resid_hook(self, module, args, kwargs):
+        layer = module.self_attn.layer_idx
         hs = kwargs["hidden_states"] if "hidden_states" in kwargs else args[0]
         if self.all_rows:
-            self.norms[module.self_attn.layer_idx] = hs.detach().float().norm(dim=-1)   # [B, L]
+            self.norms[layer] = hs.detach().float().norm(dim=-1)   # [B, L]
+            if layer in self.keep_hidden:
+                self.hidden[layer] = hs.detach()                    # [B, L, D]
         else:
-            self.hidden[module.self_attn.layer_idx] = hs[0].detach()   # [L, D]
+            self.hidden[layer] = hs[0].detach()   # [L, D]
+        if self.stop_early and layer == self._last and layer not in self.layers:
+            raise StopForward
 
 
 def mma_attention_mask(seq_len: int, media_pos, question_pos, dtype=None, device=None):
@@ -253,8 +328,9 @@ def mma_attention_mask(seq_len: int, media_pos, question_pos, dtype=None, device
     return mask.masked_fill(~allowed, torch.finfo(dtype).min)[None, None]
 
 
-def attention_evidence(layers_qk, r_pos, m_pos, heads=None, norm: str = "block"):
-    """Evidence weights over media tokens, E = A_mm · A_mr.
+def attention_evidence(layers_qk, r_pos, m_pos, heads=None, norm: str = "block",
+                       layers_qk_raw=None, mm_blend: float = 0.3):
+    """Evidence weights over media tokens from layer Q/K.
 
     r_pos: positions of the text the media is read against. Policy cards use the
     question plus the rollout's own reasoning tokens, so each rollout gets its own
@@ -268,23 +344,71 @@ def attention_evidence(layers_qk, r_pos, m_pos, heads=None, norm: str = "block")
         exposes (keys at or before it plus all r keys); A_mm / A_mr are its
         media / r slices, and weight_i = Σ_j E_ij is the 2-hop attention mass
         media token i sends to r.
+      norm="mutual" (v13): RoPE-decoupled bidirectional mutual QK. Combines causal
+        post-RoPE T->M attention (P_causal) with de-RoPE pre-RoPE mean-centered
+        column-softmax M->T retrieval (P_upper) via sink-canceling geometric coupling,
+        weighted by an upper-triangular perceptual-concept token gate alpha_t, plus
+        residual intra-media diffusion (mm_blend).
     E is averaged over layers / heads before the reduction. Returns (weights [n_m]
     summing to 1, per-(layer, head) weights [L*H][n_m]) as Python lists.
     """
     import torch
 
+    if norm not in QK_NORMS:
+        raise ValueError(f"norm must be one of {QK_NORMS}, got {norm!r}")
+
     def reduce(e):
         return e.sum(-1) if norm == "joint" else e.max(-1).values
 
+    raw_list = list(layers_qk_raw) if layers_qk_raw is not None else [None] * len(layers_qk)
+    if len(raw_list) != len(layers_qk):
+        raise ValueError(f"layers_qk_raw length {len(raw_list)} != layers_qk length {len(layers_qk)}")
+
     e_sum, n, per_head = 0.0, 0, []
-    for q, k in layers_qk:
+    for (q, k), raw_pair in zip(layers_qk, raw_list):
         H, L, d = q.shape
         hs = list(heads) if heads else list(range(H))
         rep = H // k.shape[0]                                 # GQA: query head h reads kv head h // rep
+        kv_idx = [h // rep for h in hs]
         q = q[hs].float()
-        k = k[[h // rep for h in hs]].float()
+        k = k[kv_idx].float()
         mp = torch.as_tensor(m_pos, device=q.device)
         rp = torch.as_tensor(r_pos, device=q.device)
+        if norm == "mutual":
+            if raw_pair is not None:
+                qr, kr = raw_pair
+                qr = qr[hs].float()
+                kr = kr[kv_idx].float()
+            else:
+                qr, kr = q, k
+            # 1) Lower-triangular causal T -> M (post-RoPE)
+            s_tm = (q[:, rp] @ k[:, mp].transpose(-1, -2)) / math.sqrt(d)   # [h, n_r, n_m]
+            causal_ok = mp[None, :] <= rp[:, None]                          # [n_r, n_m]
+            has_prior = causal_ok.any(dim=-1, keepdim=True)
+            eff_mask = torch.where(has_prior, causal_ok, torch.ones_like(causal_ok))
+            p_causal = torch.softmax(s_tm.masked_fill(~eff_mask[None, :, :], float("-inf")), dim=-1).transpose(-1, -2)
+            # 2) Upper-triangular de-RoPE M -> T (pre-RoPE)
+            s_mt = (qr[:, mp] @ kr[:, rp].transpose(-1, -2)) / math.sqrt(d)  # [h, n_m, n_r]
+            s_mt_c = s_mt - s_mt.mean(dim=-1, keepdim=True)
+            m_sel = s_mt_c.max(dim=-1, keepdim=True).values.clamp_min(0.0) + 1e-6
+            m_sel = m_sel / m_sel.sum(dim=1, keepdim=True).clamp_min(1e-12)
+            alpha_t = (torch.softmax(s_mt, dim=-1) * m_sel).sum(dim=1)       # [h, n_r] perceptual-concept gate
+            p_upper = torch.softmax(s_mt_c, dim=1)                           # [h, n_m, n_r]
+            # 3) Sink-canceling geometric mutual coupling + concept gate
+            mutual = torch.sqrt((p_causal * p_upper).clamp_min(1e-12))
+            mutual = mutual / mutual.sum(dim=1, keepdim=True).clamp_min(1e-12)
+            e_raw = (mutual * alpha_t.unsqueeze(1)).sum(dim=-1)              # [h, n_m]
+            blend = float(mm_blend)
+            if blend > 0:
+                a_mm = torch.softmax((q[:, mp] @ k[:, mp].transpose(-1, -2)) / math.sqrt(d), dim=-1)
+                e_mm = torch.bmm(a_mm, e_raw.unsqueeze(-1)).squeeze(-1)
+                e_mm = e_mm / e_mm.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+                head_w = (1.0 - blend) * e_raw + blend * e_mm
+            else:
+                head_w = e_raw
+            per_head.append(head_w)
+            e_sum, n = e_sum + head_w.sum(0), n + head_w.shape[0]
+            continue
         qm = q[:, mp]                                         # media queries [h, n_m, d]
         if norm == "joint":
             visible = torch.arange(L, device=q.device)[None, :] <= mp[:, None]
@@ -298,11 +422,95 @@ def attention_evidence(layers_qk, r_pos, m_pos, heads=None, norm: str = "block")
             e = a_mm @ a_mr                                   # [h, n_m, n_r]
         per_head.append(reduce(e))
         e_sum, n = e_sum + e.sum(0), n + e.shape[0]
-    w = reduce(e_sum / n)
+    w = (e_sum / n) if norm == "mutual" else reduce(e_sum / n)
     w = w / w.sum().clamp_min(1e-12)
     ph = torch.cat(per_head, 0)
     ph = ph / ph.sum(-1, keepdim=True).clamp_min(1e-12)
     return w.tolist(), ph.tolist()
+
+
+def _sinks(token_norms, factor: float) -> set:
+    """Indices of attention-sink tokens: residual norm > factor * median."""
+    med = statistics.median(token_norms) if token_norms else 0.0
+    return {i for i, n in enumerate(token_norms) if med > 0 and n > factor * med}
+
+
+def remove_sinks(weights, token_norms, factor: float = DEFAULT_RESOLVER["sink_factor"]) -> List[float]:
+    """Zero the weights of attention-sink tokens and renormalize (as resolve_cards does)."""
+    sinks = _sinks(list(token_norms or []), factor)
+    w = [0.0 if i in sinks else float(x) for i, x in enumerate(weights)]
+    s = sum(w)
+    return [x / s for x in w] if s > 0 else w
+
+
+def prompt_evidence(layers_qk, m_pos, q_pos, token_norms=None, heads=None, norm: str = "block",
+                    sink_factor: float = DEFAULT_RESOLVER["sink_factor"]) -> List[float]:
+    """E = A_mm · A_mr over the media tokens with r = the question alone: the policy's
+    evidence before it has written any reasoning, which the evidence prefix is built
+    from. Attention sinks removed."""
+    w, _ = attention_evidence(layers_qk, list(q_pos), list(m_pos), heads, norm)
+    return remove_sinks(w, token_norms, sink_factor) if token_norms else w
+
+
+def fuse_evidence(e_policy, e_judge=None, judge_share: float = 0.5, eps: float = 1e-6) -> List[float]:
+    """Log-linear pool (weighted geometric mean) of two evidence distributions over the
+    same tokens: E ∝ E_policy^(1-λ) · E_judge^λ, λ = judge_share; E_policy alone when
+    the judge has none for this sample."""
+    if not e_judge:
+        return [float(x) for x in e_policy]
+    w = [(p + eps) ** (1 - judge_share) * (j + eps) ** judge_share for p, j in zip(e_policy, e_judge)]
+    s = sum(w)
+    return [x / s for x in w]
+
+
+def _overlap(a0, a1, b0, b1) -> float:
+    return max(0.0, min(a1, b1) - max(a0, b0))
+
+
+def transfer_weights(src_metas: List[TokenMeta], src_weights, dst_metas: List[TokenMeta]) -> List[float]:
+    """Move one model's media-token weights onto another model's media tokens.
+
+    The two models tokenize the same media differently (Qwen3-Omni audio ~13 tokens/s
+    vs Qwen2.5-Omni 25/s; 16-px vs 14-px patches), so tokens are matched by geometry:
+    each source token spreads its weight over the destination tokens of the same
+    modality and item in proportion to their overlap in time (start / end) and / or
+    space (bbox_norm). Mass-preserving; the result is renormalized to sum to 1 (all
+    zero when nothing overlaps).
+    """
+    import bisect
+
+    groups: Dict[Tuple[str, int], List[int]] = {}
+    for i, m in enumerate(dst_metas):
+        groups.setdefault((m.modality, m.item), []).append(i)
+    timed = {}  # items whose tokens are in time order: candidates found by bisection
+    for key, idx in groups.items():
+        if all(dst_metas[i].start is not None for i in idx):
+            starts, ends = [dst_metas[i].start for i in idx], [dst_metas[i].end for i in idx]
+            if starts == sorted(starts) and ends == sorted(ends):
+                timed[key] = (starts, ends)
+    out = [0.0] * len(dst_metas)
+    for m, w in zip(src_metas, src_weights):
+        idx = groups.get((m.modality, m.item))
+        if not idx or w <= 0:
+            continue
+        if m.start is not None and (m.modality, m.item) in timed:
+            starts, ends = timed[(m.modality, m.item)]
+            idx = idx[bisect.bisect_right(ends, m.start):bisect.bisect_left(starts, m.end)]
+        ov = []
+        for i in idx:
+            d, o = dst_metas[i], 1.0
+            if m.start is not None and d.start is not None:
+                o *= _overlap(m.start, m.end, d.start, d.end)
+            if m.bbox_norm is not None and d.bbox_norm is not None:
+                a, b = m.bbox_norm, d.bbox_norm
+                o *= _overlap(a[0], a[2], b[0], b[2]) * _overlap(a[1], a[3], b[1], b[3])
+            if o > 0:
+                ov.append((i, o))
+        total = sum(o for _, o in ov)
+        for i, o in ov:
+            out[i] += w * o / total
+    s = sum(out)
+    return [x / s for x in out] if s > 0 else out
 
 
 # --- 3-4. resolver -------------------------------------------------------------------
@@ -447,10 +655,7 @@ def resolve_cards(weights, metas: List[TokenMeta], head_weights=None, token_norm
     """
     cfg = {**DEFAULT_RESOLVER, **(cfg or {})}
     w = [float(x) for x in weights]
-    sinks = set()
-    if token_norms:  # attention sinks: massive-activation media tokens
-        med = statistics.median(token_norms)
-        sinks = {i for i, n in enumerate(token_norms) if med > 0 and n > cfg["sink_factor"] * med}
+    sinks = _sinks(token_norms, cfg["sink_factor"]) if token_norms else set()  # massive-activation tokens
     w = [0.0 if i in sinks else x for i, x in enumerate(w)]
     total = sum(w)
     if not metas or total <= 0:

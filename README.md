@@ -31,6 +31,39 @@
 
 <img src="assets/overview.png" width="100%" />
 
+## ✨ Branch: `spacetime-pid-based-on-AudioRubric`
+
+This branch starts from the clean **AudioRubrics** codebase (`evolving_rubric_reward`: fast Call 1 returning `new_rubrics + judgments` + lean Call 2 returning scalar weights + static fallback) and adds the Paradigm I **PID-inspired mid-layer spacetime latent readouts** from `OMNI5O/spacetime-pid` as **extra reference-only Judge context** (not grading criteria).
+
+### What Is Added
+- **`src/omni_r1/evidence.py` & `src/omni_r1/bottleneck.py`**:
+  - Backwards-compatible `QKRecorder` superset (`keep_hidden`, upstream Qwen2.5/Qwen3 RoPE support).
+  - Single early-stopped Student prompt forward extracting middle-layer (`L_mid ≈ N/3`, e.g., `L9` for 7B) visual/audio hidden states, QK modality shares `(alpha_v, alpha_a)`, and non-sink QK focus indices (`L_qk ≈ [0.25N, 0.33N, 0.67N]`).
+  - Frozen `ref_model` decoding (separate ZeRO-3 gather) into pure structured text readouts (no PNG):
+    - **Audio-only**: `z_all`, `3×` segmented `audio_timeline`, `z_focus` (top-35% attended frames), and conditional `z_speech` probe.
+    - **Omni (image/video + audio)**: **PID-inspired** unimodal/joint triplet `(z_v [+ z_v_focus or visual_timeline], z_a [+ audio_timeline], z_all)` plus QK modality shares `(alpha_v, alpha_a)`. *(Strictly described as PID-inspired rather than exact 4-way numeric PID decomposition.)*
+- **`src/omni_r1/evolving_rubric_reward.py` & `src/omni_r1/rubric_reward.py`**:
+  - Injects `INTUITION_READOUT_GUIDE` + structured readout block into Call 1 (and static fallback) with explicit guardrails: readouts are **reference only, never grading criteria**, and the original media always overrides conflicts. Call 2 (weights) stays lean with zero readout bloat.
+  - Supports `--rubric_path seed` using 4 generic multimodal seed rubrics when training on new datasets without precomputed rubric JSONL.
+  - Local `30B-Omni` / vLLM (`JUDGE_BACKEND=openai`) hardening: explicit `max_tokens=4096` (`JUDGE_MAX_TOKENS`), optional `JUDGE_DISABLE_THINKING=true`, `<think>...</think>` stripping before JSON parsing, temperature escalation across retries `(0.0, 0.2, 0.4, 0.6)`, and stderr failure diagnostics.
+- **`scripts/run_evolve_spacetime_pid.sh` & `tests/test_spacetime_pid.py`**:
+  - Unified launcher supporting both Gemini API and local OpenAI-compatible `30B-Omni` endpoints, plus `DRY_RUN=1`.
+
+### Quick Launch
+
+```bash
+# Gemini API
+GEMINI_API_KEY=... bash scripts/run_evolve_spacetime_pid.sh
+
+# Local 30B-Omni vLLM
+JUDGE_BACKEND=openai OPENAI_BASE_URL=http://127.0.0.1:8000/v1 \
+  RUBRIC_JUDGE_MODEL=Qwen3-Omni-30B-A3B-Instruct \
+  JUDGE_MAX_TOKENS=4096 JUDGE_DISABLE_THINKING=false \
+  bash scripts/run_evolve_spacetime_pid.sh
+```
+
+---
+
 ## 🔥 Overview
 
 **AudioRubrics** is a reinforcement learning framework that supervises audio reasoning with **self-evolving, audio-grounded rubric rewards**.

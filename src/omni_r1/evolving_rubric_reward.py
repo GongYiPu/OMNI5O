@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -29,6 +30,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from omni_r1 import rubric_reward as _rr
+from omni_r1.bottleneck import (
+    INTUITION_READOUT_GUIDE,
+    extract_intuition_log_fields,
+    format_intuition_readout_block,
+)
 from omni_r1.rubric_reward import (
     JUDGE_WORDS,
     _get_client,
@@ -36,8 +42,33 @@ from omni_r1.rubric_reward import (
     _load_rubrics,
     _media_of,
     _media_parts,
+    _parse_json_response,
     rubric_reward,
 )
+
+# Used only when --rubric_path seed is passed (e.g. new datasets without precomputed JSONL).
+DEFAULT_SEED_RUBRICS: List[Dict[str, Any]] = [
+    {
+        "category": "Evidence Grounding",
+        "criterion": "Cites concrete perceptual cues directly supported by the original media rather than unsupported assumptions.",
+        "weight": 0.25,
+    },
+    {
+        "category": "Temporal & Spatial Precision",
+        "criterion": "Correctly distinguishes the order, timing, duration, or coexistence of relevant events in the media.",
+        "weight": 0.25,
+    },
+    {
+        "category": "Logical Reasoning",
+        "criterion": "Connects the cited perceptual evidence coherently to the question and final answer without contradictions.",
+        "weight": 0.25,
+    },
+    {
+        "category": "Anti-Hallucination & Conciseness",
+        "criterion": "Avoids fabricating sounds, speech, or visual details absent from the original media and stays focused on the question.",
+        "weight": 0.25,
+    },
+]
 
 # --- module-level state ------------------------------------------------------
 
@@ -103,9 +134,11 @@ def _extract_think(text: str) -> str:
 
 
 def _strip_code_fences(txt: str) -> str:
-    txt = re.sub(r"^```(?:json)?\s*", "", txt.strip())
+    txt = (txt or "").strip()
+    txt = txt.rsplit("</think>", 1)[-1].strip()
+    txt = re.sub(r"^```(?:json)?\s*", "", txt)
     txt = re.sub(r"\s*```\s*$", "", txt)
-    return txt
+    return txt.strip()
 
 
 # --- Gemini Call #1: generate new rubrics + judge all rubrics on 8 rollouts --
@@ -118,6 +151,13 @@ def _extract_answer_letter(text: str) -> str:
     return m.group(1).upper() if m else ""
 
 
+def _think_char_limit() -> int:
+    raw = os.environ.get("EVOLVE_THINK_CHAR_LIMIT", "").strip()
+    if raw:
+        return int(raw)
+    return 1200 if os.environ.get("JUDGE_BACKEND", "gemini").lower() == "openai" else 2000
+
+
 def _build_call1_messages(
     question: str,
     static_rubrics: List[Dict[str, Any]],
@@ -127,6 +167,7 @@ def _build_call1_messages(
     system_prompt: str,
     gt_letter: str = "",
     kind: str = "audio",
+    intuition: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     static_lines = []
     for i, c in enumerate(static_rubrics, 1):
@@ -136,12 +177,13 @@ def _build_call1_messages(
     static_block = "\n".join(static_lines) if static_lines else "(none)"
 
     gt_norm = (gt_letter or "").strip().upper()
+    think_limit = _think_char_limit()
     response_lines = []
     correctness_summary = []
     for i, comp in enumerate(completions_8, 1):
         think = _extract_think(comp)
-        if len(think) > 2000:
-            think = think[:2000] + " ... [truncated]"
+        if len(think) > think_limit:
+            think = think[:think_limit] + " ... [truncated]"
         ans = _extract_answer_letter(comp)
         if gt_norm and ans:
             tag = "CORRECT" if ans == gt_norm else f"WRONG (chose {ans})"
@@ -154,12 +196,27 @@ def _build_call1_messages(
     responses_block = "\n\n".join(response_lines)
     correctness_block = "\n".join(correctness_summary)
 
+    readout_block = format_intuition_readout_block(intuition)
+    intuition_section = (
+        f"## Student Internal Perceptual Readouts (Reference Only — NOT Grading Criteria)\n"
+        f"{INTUITION_READOUT_GUIDE}\n\n"
+        f"{readout_block}\n\n"
+        if readout_block else ""
+    )
+    readout_guardrail = (
+        "Do NOT create rubrics that mention, quote, or test the student's internal readouts "
+        "(z_all, z_focus, z_v, z_a, z_speech, audio_timeline); every rubric must evaluate "
+        "the reasoning against the original media and question.\n"
+        if readout_block else ""
+    )
+
     schema_instructions = (
         f"\n\n## Required Output (strict JSON, no code fences)\n"
         f"Generate AT MOST {max_new} new rubrics that are non-redundant with "
         f"the static rubrics S1..S{len(static_rubrics)} above. Each new "
         f"rubric must include a 'polarity' field: 'positive' (satisfied = "
         f"good) or 'negative' (satisfied = bad/flaw present).\n"
+        f"{readout_guardrail}"
         f"Then judge ALL rubrics (static + new) against EACH of the {len(completions_8)} "
         f"responses T1..T{len(completions_8)}. Use exactly 'Yes' or 'No'.\n\n"
         f"Schema:\n"
@@ -190,6 +247,7 @@ def _build_call1_messages(
     user_text = (
         f"## Question\n{question}\n\n"
         f"{gt_section}"
+        f"{intuition_section}"
         f"## Existing (static) rubrics\n{static_block}\n\n"
         f"## Candidate Responses ({len(completions_8)} rollouts of the same prompt)\n"
         f"{responses_block}\n\n"
@@ -215,8 +273,12 @@ def _call1_generate_and_judge(
     max_retries: int = 4,
 ) -> Optional[Dict[str, Any]]:
     client = _get_client()
-    extra_kwargs = _create_kwargs(reasoning_effort)
+    temps = (0.0, 0.2, 0.4, 0.6)
     for attempt in range(max_retries):
+        temp = temps[min(attempt, len(temps) - 1)]
+        extra_kwargs = _create_kwargs(reasoning_effort, temperature=temp)
+        finish_reason = None
+        raw_txt = ""
         try:
             resp = client.chat.completions.create(
                 model=model,
@@ -224,8 +286,12 @@ def _call1_generate_and_judge(
                 timeout=180,
                 **extra_kwargs,
             )
-            txt = _strip_code_fences(resp.choices[0].message.content or "")
-            data = json.loads(txt)
+            choice = resp.choices[0]
+            finish_reason = getattr(choice, "finish_reason", None)
+            raw_txt = choice.message.content or ""
+            data = _parse_json_response(raw_txt)
+            if data is None:
+                raise ValueError("unparseable JSON response")
             new_rubrics = data.get("new_rubrics", [])
             judgments = data.get("judgments", {})
             if not isinstance(new_rubrics, list) or not isinstance(judgments, dict):
@@ -246,6 +312,12 @@ def _call1_generate_and_judge(
             return {"new_rubrics": new_rubrics, "judgments": judgments}
         except Exception as e:
             msg = str(e)[:120]
+            tail = raw_txt[-120:].replace("\n", "\\n")
+            print(
+                f"[evolving_rubric] call1 attempt={attempt + 1}/{max_retries} "
+                f"finish_reason={finish_reason} len={len(raw_txt)} err={msg} tail={tail!r}",
+                file=sys.stderr, flush=True,
+            )
             if any(k in msg for k in ("429", "503", "UNAVAILABLE", "RESOURCE_EXHAUSTED")):
                 time.sleep(min(30, 2 * (2**attempt)))
                 continue
@@ -357,8 +429,12 @@ def _call2_assign_weights(
     K = len(kept_rubric_texts)
     messages = _build_call2_messages(question, media_parts, kept_rubric_texts, kind)
     client = _get_client()
-    extra_kwargs = _create_kwargs(reasoning_effort)
+    temps = (0.0, 0.2, 0.4, 0.6)
     for attempt in range(max_retries):
+        temp = temps[min(attempt, len(temps) - 1)]
+        extra_kwargs = _create_kwargs(reasoning_effort, temperature=temp)
+        finish_reason = None
+        raw_txt = ""
         try:
             resp = client.chat.completions.create(
                 model=model,
@@ -366,8 +442,12 @@ def _call2_assign_weights(
                 timeout=120,
                 **extra_kwargs,
             )
-            txt = _strip_code_fences(resp.choices[0].message.content or "")
-            data = json.loads(txt)
+            choice = resp.choices[0]
+            finish_reason = getattr(choice, "finish_reason", None)
+            raw_txt = choice.message.content or ""
+            data = _parse_json_response(raw_txt)
+            if data is None:
+                raise ValueError("unparseable JSON response")
             weights = data.get("weights")
             if not isinstance(weights, list) or len(weights) != K:
                 raise ValueError("bad weights shape")
@@ -378,6 +458,12 @@ def _call2_assign_weights(
             return [w / total for w in weights]
         except Exception as e:
             msg = str(e)[:120]
+            tail = raw_txt[-120:].replace("\n", "\\n")
+            print(
+                f"[evolving_rubric] call2 attempt={attempt + 1}/{max_retries} "
+                f"finish_reason={finish_reason} len={len(raw_txt)} err={msg} tail={tail!r}",
+                file=sys.stderr, flush=True,
+            )
             if any(k in msg for k in ("429", "503", "UNAVAILABLE", "RESOURCE_EXHAUSTED")):
                 time.sleep(min(30, 2 * (2**attempt)))
                 continue
@@ -418,6 +504,7 @@ def _evolve_one_prompt(
     step: int,
     gt_letter: str = "",
     kind: str = "audio",
+    intuition: Optional[Dict[str, Any]] = None,
 ) -> Optional[List[float]]:
     """Returns 8 floats in [0,1] or None on failure."""
     if not Path(media_path).exists():
@@ -445,6 +532,7 @@ def _evolve_one_prompt(
         system_prompt=system_prompt,
         gt_letter=gt_letter,
         kind=kind,
+        intuition=intuition,
     )
     n_static = len(static_rubrics)
     n_rollouts = len(completions_8)
@@ -498,7 +586,7 @@ def _evolve_one_prompt(
 
     scores = _compute_rewards(kept_ids, kept_judgments, weights, n_rollouts)
 
-    _log_evolve(output_dir, {
+    log_entry = {
         "step": step,
         "sample_id": sample_id,
         "kind": kind,
@@ -509,7 +597,11 @@ def _evolve_one_prompt(
         "kept_judgments": kept_judgments,
         "weights": weights,
         "scores": scores,
-    })
+    }
+    pid_fields = extract_intuition_log_fields(intuition)
+    if pid_fields:
+        log_entry["spacetime_pid"] = pid_fields
+    _log_evolve(output_dir, log_entry)
     return scores
 
 
@@ -566,10 +658,14 @@ def evolving_rubric_reward(
             rubric_judge_reasoning=rubric_judge_reasoning,
         )
 
-    _load_rubrics(rubric_path)
+    use_seed_rubrics = str(rubric_path).strip().lower() == "seed"
+    if not use_seed_rubrics:
+        _load_rubrics(rubric_path)
     system_prompt = (_load_evolve_system_prompt(evolving_system_prompt_path)
                      if evolving_system_prompt_path else None)
     if system_prompt is None:
+        if use_seed_rubrics:
+            return [rubric_neutral * reward_weight] * len(completions)
         # Cannot run evolving without prompt — full fallback
         return rubric_reward(
             completions=completions, kwargs_list=kwargs_list,
@@ -597,13 +693,13 @@ def evolving_rubric_reward(
         groups.setdefault(str(sid), []).append(i)
 
     fallback_indices: List[int] = []
-    # (sid, indices, question, media_path, kind, system_prompt, static_rubrics, completions_8, gt_letter)
+    # (sid, indices, question, media_path, kind, system_prompt, static_rubrics, completions_8, gt_letter, intuition)
     tasks = []
     for sid, idxs in groups.items():
         if len(idxs) != 8:
             fallback_indices.extend(idxs)
             continue
-        rec = _rr._rubric_store.get(sid)
+        rec = {"rubrics": DEFAULT_SEED_RUBRICS} if use_seed_rubrics else _rr._rubric_store.get(sid)
         if rec is None:
             fallback_indices.extend(idxs)
             continue
@@ -620,8 +716,9 @@ def evolving_rubric_reward(
             if m:
                 gt_letter = m.group(1)
         completions_8 = [completions[i][0]["content"] for i in idxs]
+        intuition = kw0.get("spacetime_pid_intuition")
         tasks.append((sid, idxs, question, media_path, kind, sys_prompt,
-                      rec["rubrics"], completions_8, gt_letter))
+                      rec["rubrics"], completions_8, gt_letter, intuition))
 
     # Run per-prompt evolving in parallel
     if tasks:
@@ -633,9 +730,9 @@ def evolving_rubric_reward(
                     rubric_judge_model, eff_reasoning,
                     evolving_topk, evolving_max_new,
                     evolving_uniform_weights, sp,
-                    output_dir, step, gt, kind,
+                    output_dir, step, gt, kind, intuition,
                 ): (sid, idxs)
-                for (sid, idxs, q, mp, kind, sp, static, comps, gt) in tasks
+                for (sid, idxs, q, mp, kind, sp, static, comps, gt, intuition) in tasks
             }
             for fut in as_completed(fut_to_task):
                 sid, idxs = fut_to_task[fut]
@@ -656,21 +753,25 @@ def evolving_rubric_reward(
                 else:
                     fallback_indices.extend(idxs)
 
-    # Fallback: run static rubric_reward on the failing slice
+    # Fallback: run static rubric_reward on the failing slice (or neutral score in seed mode)
     if fallback_indices:
         fallback_indices_sorted = sorted(set(fallback_indices))
-        fb_completions = [completions[i] for i in fallback_indices_sorted]
-        fb_kwargs = [kwargs_list[i] for i in fallback_indices_sorted]
-        fb_rewards = rubric_reward(
-            completions=fb_completions, kwargs_list=fb_kwargs,
-            ref_generate=ref_generate, log_dir=log_dir,
-            reward_weight=reward_weight, rubric_path=rubric_path,
-            rubric_judge_model=rubric_judge_model,
-            rubric_workers=rubric_workers, rubric_neutral=rubric_neutral,
-            rubric_judge_reasoning=rubric_judge_reasoning,
-        )
-        for j, gi in enumerate(fallback_indices_sorted):
-            rewards[gi] = fb_rewards[j]
+        if use_seed_rubrics:
+            for gi in fallback_indices_sorted:
+                rewards[gi] = rubric_neutral * reward_weight
+        else:
+            fb_completions = [completions[i] for i in fallback_indices_sorted]
+            fb_kwargs = [kwargs_list[i] for i in fallback_indices_sorted]
+            fb_rewards = rubric_reward(
+                completions=fb_completions, kwargs_list=fb_kwargs,
+                ref_generate=ref_generate, log_dir=log_dir,
+                reward_weight=reward_weight, rubric_path=rubric_path,
+                rubric_judge_model=rubric_judge_model,
+                rubric_workers=rubric_workers, rubric_neutral=rubric_neutral,
+                rubric_judge_reasoning=rubric_judge_reasoning,
+            )
+            for j, gi in enumerate(fallback_indices_sorted):
+                rewards[gi] = fb_rewards[j]
         _log_evolve(output_dir, {
             "step": step, "fallback_count": len(fallback_indices_sorted),
         })

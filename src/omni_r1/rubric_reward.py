@@ -19,15 +19,19 @@ from __future__ import annotations
 
 import base64
 import functools
+import hashlib
 import json
 import mimetypes
 import os
+import sys
 import threading
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+from omni_r1.bottleneck import INTUITION_READOUT_GUIDE, format_intuition_readout_block
 
 # Lazy import of OpenAI client to avoid hard dep at module load.
 _client_cache: Optional[Any] = None
@@ -60,6 +64,18 @@ def _get_client():
             _client_pool = [AzureOpenAI(azure_endpoint=endpoint, azure_ad_token_provider=_tok, api_version=apiver)]
             _client_iter = itertools.cycle(_client_pool)
             print(f"[rubric] TRAPI judge backend (token file {tok_file})")
+        elif backend == "openai":
+            from openai import OpenAI
+            base_url = (
+                os.environ.get("OPENAI_BASE_URL")
+                or os.environ.get("JUDGE_BASE_URL")
+                or "http://127.0.0.1:8000/v1"
+            ).rstrip("/")
+            raw = os.environ.get("OPENAI_API_KEY", "") or os.environ.get("JUDGE_API_KEY", "")
+            keys = [k.strip() for k in raw.split(",") if k.strip()] or ["EMPTY"]
+            _client_pool = [OpenAI(api_key=k, base_url=base_url) for k in keys]
+            _client_iter = itertools.cycle(_client_pool)
+            print(f"[rubric] OpenAI-compatible judge backend ({base_url}, {len(_client_pool)} key(s))")
         else:
             from openai import OpenAI
             raw = os.environ.get("GEMINI_API_KEYS", "") or os.environ.get("GEMINI_API_KEY", "")
@@ -75,14 +91,45 @@ def _get_client():
 
 
 # Backend-aware create kwargs: TRAPI(gpt-audio) doesn't take temperature/reasoning_effort,
-# uses max_completion_tokens; Gemini uses temperature=0 (+optional reasoning_effort).
-def _create_kwargs(reasoning_effort=None):
-    if os.environ.get("JUDGE_BACKEND", "gemini").lower() == "trapi":
+# uses max_completion_tokens; OpenAI/vLLM (e.g., local 30B-Omni) gets explicit max_tokens
+# and optional chat_template_kwargs.enable_thinking=false; Gemini uses temperature (+optional reasoning_effort).
+def _create_kwargs(reasoning_effort=None, temperature: float = 0.0):
+    backend = os.environ.get("JUDGE_BACKEND", "gemini").lower()
+    if backend == "trapi":
         return {"max_completion_tokens": int(os.environ.get("TRAPI_MAX_TOKENS", "3000"))}
-    kw = {"temperature": 0}
+    kw: Dict[str, Any] = {"temperature": float(temperature)}
+    raw_max_tokens = os.environ.get("JUDGE_MAX_TOKENS", "").strip()
+    if raw_max_tokens:
+        kw["max_tokens"] = int(raw_max_tokens)
+    elif backend == "openai":
+        kw["max_tokens"] = 4096
     if reasoning_effort:
         kw["reasoning_effort"] = reasoning_effort
+    if backend == "openai" and os.environ.get("JUDGE_DISABLE_THINKING", "").strip().lower() in ("1", "true", "yes"):
+        kw["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
     return kw
+
+
+def _parse_json_response(txt: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Parse a JSON object from judge text, stripping optional <think>...</think> and fences."""
+    cleaned = (txt or "").strip()
+    cleaned = cleaned.rsplit("</think>", 1)[-1].strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+    cleaned = re.sub(r"\s*```\s*$", "", cleaned).strip()
+    if not cleaned:
+        return None
+    try:
+        val = json.loads(cleaned)
+        return val if isinstance(val, dict) else None
+    except Exception:
+        m = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+        if m:
+            try:
+                val = json.loads(m.group(0))
+                return val if isinstance(val, dict) else None
+            except Exception:
+                return None
+    return None
 
 
 def _load_rubrics(path: str) -> None:
@@ -231,16 +278,23 @@ def _media_parts(path: str, kind: str = "audio") -> Tuple[Dict[str, Any], ...]:
 
 
 def _judge_prompt(question: str, response: str, rubrics: List[Dict[str, Any]],
-                  kind: str = "audio") -> str:
+                  kind: str = "audio", intuition: Optional[Dict[str, Any]] = None) -> str:
     rubric_text = "\n".join(
         f"R{i+1} ({c['category']}, weight {c['weight']:.2f}): {c['criterion']}"
         for i, c in enumerate(rubrics)
     )
+    readout_block = format_intuition_readout_block(intuition)
+    intuition_section = (
+        f"\n[Student Internal Perceptual Readouts — Reference Only, NOT Grading Criteria]:\n"
+        f"{INTUITION_READOUT_GUIDE}\n\n"
+        f"{readout_block}\n"
+        if readout_block else ""
+    )
     w = JUDGE_WORDS[kind]
-    return f"""You are an expert {w['noun']} response evaluator. {w['perceive']}, read the question, candidate response, and 5 binary rubrics. For each rubric, decide whether the candidate response satisfies it (Yes) or not (No).
+    return f"""You are an expert {w['noun']} response evaluator. {w['perceive']}, read the question, candidate response, and {len(rubrics)} binary rubrics. For each rubric, decide whether the candidate response satisfies it (Yes) or not (No).
 
 [Question]: {question}
-
+{intuition_section}
 [Candidate Response]:
 {response}
 
@@ -248,7 +302,7 @@ def _judge_prompt(question: str, response: str, rubrics: List[Dict[str, Any]],
 {rubric_text}
 
 Return strictly JSON (no code fences):
-{{"R1": "Yes|No", "R2": "Yes|No", "R3": "Yes|No", "R4": "Yes|No", "R5": "Yes|No"}}"""
+{{{", ".join(f'"R{i+1}": "Yes|No"' for i in range(len(rubrics)))}}}"""
 
 
 def _judge_one(
@@ -261,9 +315,12 @@ def _judge_one(
     max_retries: int = 4,
     reasoning_effort: Optional[str] = None,
     kind: str = "audio",
+    intuition: Optional[Dict[str, Any]] = None,
 ) -> Optional[float]:
     """Run the judge on one (sample, completion) pair. Returns Σ w_k · 1[Yes_k] or None on failure."""
-    cache_key = f"{sample_id}|{hash(completion_text)}"
+    readout_block = format_intuition_readout_block(intuition)
+    readout_sig = hashlib.sha1(readout_block.encode("utf-8")).hexdigest()[:8] if readout_block else ""
+    cache_key = f"{sample_id}|{readout_sig}|{hash(completion_text)}"
     if cache_key in _score_cache:
         return _score_cache[cache_key]
     if not Path(media_path).exists():
@@ -272,10 +329,14 @@ def _judge_one(
         media_parts = _media_parts(media_path, kind)
     except Exception:
         return None
-    prompt = _judge_prompt(question, completion_text, rubrics, kind)
+    prompt = _judge_prompt(question, completion_text, rubrics, kind, intuition=intuition)
     client = _get_client()
-    extra_kwargs = _create_kwargs(reasoning_effort)
+    temps = (0.0, 0.2, 0.4, 0.6)
     for attempt in range(max_retries):
+        temp = temps[min(attempt, len(temps) - 1)]
+        extra_kwargs = _create_kwargs(reasoning_effort, temperature=temp)
+        finish_reason = None
+        raw_txt = ""
         try:
             resp = client.chat.completions.create(
                 model=model,
@@ -286,10 +347,12 @@ def _judge_one(
                 timeout=120,
                 **extra_kwargs,
             )
-            txt = resp.choices[0].message.content.strip()
-            txt = re.sub(r"^```(?:json)?\s*", "", txt)
-            txt = re.sub(r"\s*```\s*$", "", txt)
-            verdicts = json.loads(txt)
+            choice = resp.choices[0]
+            finish_reason = getattr(choice, "finish_reason", None)
+            raw_txt = choice.message.content or ""
+            verdicts = _parse_json_response(raw_txt)
+            if verdicts is None:
+                raise ValueError("unparseable JSON response")
             score = 0.0
             for i, c in enumerate(rubrics, 1):
                 v = verdicts.get(f"R{i}", "No")
@@ -299,6 +362,12 @@ def _judge_one(
             return score
         except Exception as e:
             msg = str(e)[:120]
+            tail = raw_txt[-120:].replace("\n", "\\n")
+            print(
+                f"[rubric] attempt={attempt + 1}/{max_retries} finish_reason={finish_reason} "
+                f"len={len(raw_txt)} err={msg} tail={tail!r}",
+                file=sys.stderr, flush=True,
+            )
             if any(k in msg for k in ("429", "503", "UNAVAILABLE", "RESOURCE_EXHAUSTED")):
                 time.sleep(min(30, 2 * (2**attempt)))
                 continue
@@ -341,7 +410,7 @@ def rubric_reward(
         completion_text = completions[i][0]["content"]
         media_path, kind = _media_of(kw, rec)
         tasks.append((i, sample_id, completion_text, kw.get("problem", ""),
-                      media_path, kind, rec["rubrics"]))
+                      media_path, kind, rec["rubrics"], kw.get("spacetime_pid_intuition")))
 
     if not tasks:
         return rewards
@@ -349,8 +418,8 @@ def rubric_reward(
     with ThreadPoolExecutor(max_workers=rubric_workers) as ex:
         fut_to_idx = {
             ex.submit(_judge_one, sid, ct, q, mp, rb, rubric_judge_model,
-                      4, eff_reasoning, kind): i
-            for (i, sid, ct, q, mp, kind, rb) in tasks
+                      4, eff_reasoning, kind, intuition): i
+            for (i, sid, ct, q, mp, kind, rb, intuition) in tasks
         }
         for fut in as_completed(fut_to_idx):
             idx = fut_to_idx[fut]

@@ -323,6 +323,41 @@ class GRPOScriptArguments:
         metadata={"help": "'block': A_mm / A_mr softmaxed per block, weight = max_j E; "
                           "'joint': one softmax over the media-visible + r keys, weight = sum_j E."},
     )
+    # --- spacetime-pid: PID-inspired mid-layer latent readouts (Paradigm I) ---
+    use_spacetime_pid: Optional[bool] = field(
+        default=False,
+        metadata={"help": "Extract Student L_mid visual/audio hidden states and QK focus indices, "
+                          "decode question-free structured spacetime PID-inspired readouts on frozen ref_model, "
+                          "and pass them as reference-only context to the rubric judge."},
+    )
+    bottleneck_layer: Optional[int] = field(
+        default=-1,
+        metadata={"help": "Middle perception layer L_mid for spacetime-pid (-1 = auto round(N/3))."},
+    )
+    qk_layers: Optional[str] = field(
+        default="",
+        metadata={"help": "Comma-separated QK layers for spacetime-pid (empty = auto [0.25N, 0.33N, 0.67N])."},
+    )
+    focus_keep_frac: Optional[float] = field(
+        default=0.35,
+        metadata={"help": "Fraction of top QK-attended media tokens kept for z_focus."},
+    )
+    k_sink: Optional[int] = field(
+        default=2,
+        metadata={"help": "Number of initial audio sink tokens excluded from QK focus ranking."},
+    )
+    speech_probe_enabled: Optional[bool] = field(
+        default=True,
+        metadata={"help": "Enable conditional z_speech probe when audio readouts mention speech/vocals."},
+    )
+    bottleneck_max_tokens: Optional[int] = field(
+        default=40,
+        metadata={"help": "Max new tokens per decoded spacetime-pid readout."},
+    )
+    audio_segments: Optional[int] = field(
+        default=3,
+        metadata={"help": "Number of temporal windows for segmented audio_timeline readout."},
+    )
 
 
 reward_funcs_registry = {
@@ -351,6 +386,11 @@ def main(script_args, training_args, model_args):
             }
     if script_args.policy_evidence and "teacher_rubric" not in script_args.reward_funcs:
         print("[policy-evidence] only the teacher_rubric reward reads policy cards; "
+              f"reward_funcs={script_args.reward_funcs} will ignore them")
+    if script_args.use_spacetime_pid and not any(
+        rf in script_args.reward_funcs for rf in ("evolving_rubric", "rubric")
+    ):
+        print("[spacetime-pid] only 'evolving_rubric' and 'rubric' read spacetime_pid_intuition; "
               f"reward_funcs={script_args.reward_funcs} will ignore them")
     reward_funcs = []
     for func in script_args.reward_funcs:
