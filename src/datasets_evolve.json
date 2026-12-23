@@ -1,0 +1,4 @@
+{"AVQA": "/tmp/avqa/train_with_rubrics.json",
+ "ImageQA": "/tmp/image_qa/train.json",
+ "VideoQA": "/tmp/video_qa/train.json",
+ "VideoR1": "/tmp/Video-R1-data/Video-R1-260k.json"}
