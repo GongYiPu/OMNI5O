@@ -208,6 +208,66 @@ class TestGeminiJudge(unittest.TestCase):
             with patch.object(client, "_post_json", side_effect=error), patch("omni5o.gemini_judge.time.sleep"):
                 self.assertIsNone(client._call_json("prompt"))
 
+    def test_max_tokens_and_disable_thinking_payloads(self):
+        c_def = GeminiJudgeClient(api_keys=["k1"])
+        self.assertEqual(c_def.build_gemini_payload("Hi")["generationConfig"]["maxOutputTokens"], 4096)
+        self.assertEqual(c_def.build_openai_payload("Hi")["max_tokens"], 4096)
+        self.assertNotIn("chat_template_kwargs", c_def.build_openai_payload("Hi"))
+
+        c_oai = GeminiJudgeClient(backend="openai", api_keys=["k1"], max_tokens=8192, disable_thinking=True)
+        op = c_oai.build_openai_payload("Hi")
+        self.assertEqual(op["max_tokens"], 8192)
+        self.assertEqual(op["chat_template_kwargs"], {"enable_thinking": False})
+
+    def test_call_json_escalates_temperature_on_truncated_json(self):
+        client = GeminiJudgeClient(backend="openai", api_keys=["k1"], max_retries=3)
+        temps = []
+        replies = [
+            {"choices": [{"finish_reason": "length", "message": {"content": '{"verdicts": [{"id": "C1"'}}]},
+            {"choices": [{"finish_reason": "length", "message": {"content": None}}]},
+            {"choices": [{"finish_reason": "stop", "message": {"content": '{"ok": true}'}}]},
+        ]
+
+        def fake_post(url, payload, headers):
+            temps.append(payload["temperature"])
+            return replies[len(temps) - 1]
+
+        with patch.object(client, "_post_json", side_effect=fake_post), patch("omni5o.gemini_judge.time.sleep"):
+            got = client._call_json("prompt")
+        self.assertEqual(got, {"ok": True})
+        self.assertEqual(temps, [0.0, 0.2, 0.4])
+
+    def test_grade_process_batch_splits_on_failure(self):
+        client = GeminiJudgeClient(backend="openai", api_keys=["k1"], max_retries=1)
+        calls = []
+
+        def fake_call(prompt, audio_paths=()):
+            n = prompt.count("--- C")
+            calls.append(n)
+            if n == 4:
+                return None  # simulate truncated 4-candidate JSON
+            if len(calls) == 2:
+                return {
+                    "verdicts": [
+                        {"id": "C1", "rubrics": {"R1": "Yes", "R2": "No"}, "note": "ok1"},
+                        {"id": "C2", "rubrics": {"R1": "No", "R2": "Yes"}, "note": "ok2"},
+                    ]
+                }
+            return {
+                "verdicts": [
+                    {"id": "C1", "rubrics": {"R1": "Yes", "R2": "Yes"}, "note": "ok3"},
+                    {"id": "C2", "rubrics": {"R1": "No", "R2": "No"}, "note": "ok4"},
+                ]
+            }
+
+        with patch.object(client, "_call_json", side_effect=fake_call):
+            out = client.grade_process_batch("", "Weather?", ["c1", "c2", "c3", "c4"], {}, SEED_RUBRICS)
+        self.assertEqual(calls, [4, 2, 2])
+        passes, overall, notes = out
+        self.assertEqual(passes, {"R1": [True, False, True, False], "R2": [False, True, True, False]})
+        self.assertEqual(overall, [None, None, None, None])
+        self.assertEqual(notes, ["ok1", "ok2", "ok3", "ok4"])
+
 
 if __name__ == "__main__":
     unittest.main()
