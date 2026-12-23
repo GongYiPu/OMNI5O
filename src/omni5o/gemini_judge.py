@@ -24,6 +24,7 @@ import itertools
 import json
 import os
 import re
+import sys
 import threading
 import time
 import urllib.request
@@ -110,7 +111,7 @@ def _audio_b64_and_mime(audio_path: str) -> Tuple[str, str]:
     return b64, mime
 
 
-def _extract_think(text: str, limit: int = 1200) -> str:
+def _extract_think(text: str, limit: int = 800) -> str:
     m = _THINK_RE.search(text or "")
     s = (m.group(1) if m else (text or "")).strip()
     return (s[:limit] + " ...[truncated]") if len(s) > limit else s
@@ -183,6 +184,8 @@ class GeminiJudgeClient:
         max_retries: int = 4,
         rubric_system_prompt_path: Optional[str] = None,
         use_judge_overall: bool = False,
+        max_tokens: Optional[int] = None,
+        disable_thinking: Optional[bool] = None,
     ):
         self.model = model or os.environ.get("JUDGE_MODEL") or DEFAULT_GEMINI_MODEL
         self.backend = (backend or os.environ.get("JUDGE_BACKEND") or "gemini").lower()
@@ -204,6 +207,11 @@ class GeminiJudgeClient:
         self.timeout = int(timeout)
         self.max_retries = int(max_retries)
         self.use_judge_overall = bool(use_judge_overall)
+        self.max_tokens = int(max_tokens if max_tokens is not None else os.environ.get("JUDGE_MAX_TOKENS", "4096"))
+        if disable_thinking is not None:
+            self.disable_thinking = bool(disable_thinking)
+        else:
+            self.disable_thinking = os.environ.get("JUDGE_DISABLE_THINKING", "").strip().lower() in ("1", "true", "yes")
         self.rubric_system_prompt = load_evolving_rubric_system_prompt(rubric_system_prompt_path)
 
     def _next_key(self) -> str:
@@ -215,6 +223,7 @@ class GeminiJudgeClient:
         prompt_text: str,
         audio_paths: Sequence[str] = (),
         system_prompt: Optional[str] = None,
+        temperature: float = 0.0,
     ) -> Dict[str, Any]:
         """Build native Google GenAI `generateContent` JSON payload with inline WAV bytes."""
         parts: List[Dict[str, Any]] = []
@@ -223,7 +232,11 @@ class GeminiJudgeClient:
                 b64, mime = _audio_b64_and_mime(str(ap))
                 parts.append({"inlineData": {"mimeType": mime, "data": b64}})
         parts.append({"text": prompt_text})
-        gen_cfg: Dict[str, Any] = {"temperature": 0.0, "responseMimeType": "application/json"}
+        gen_cfg: Dict[str, Any] = {
+            "temperature": float(temperature),
+            "maxOutputTokens": self.max_tokens,
+            "responseMimeType": "application/json",
+        }
         eff = (self.reasoning_effort or "").strip().lower()
         if eff:
             if "gemini-3" in self.model:
@@ -246,6 +259,7 @@ class GeminiJudgeClient:
         prompt_text: str,
         audio_paths: Sequence[str] = (),
         system_prompt: Optional[str] = None,
+        temperature: float = 0.0,
     ) -> Dict[str, Any]:
         """Build OpenAI-compatible chat completions payload with `input_audio` WAV."""
         content: List[Dict[str, Any]] = []
@@ -262,12 +276,15 @@ class GeminiJudgeClient:
         messages.append({"role": "user", "content": content})
         payload: Dict[str, Any] = {
             "model": self.model,
-            "temperature": 0,
+            "temperature": float(temperature),
+            "max_tokens": self.max_tokens,
             "messages": messages,
         }
         eff = (self.reasoning_effort or "").strip().lower()
         if eff:
             payload["reasoning_effort"] = eff
+        if self.disable_thinking:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
         return payload
 
     def _post_json(self, url: str, payload: Dict[str, Any], headers: Dict[str, str]) -> Dict[str, Any]:
@@ -282,25 +299,44 @@ class GeminiJudgeClient:
         audio_paths: Sequence[str] = (),
         system_prompt: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
+        last_reason: Optional[str] = None
+        last_txt = ""
         for attempt in range(self.max_retries):
             key = self._next_key()
+            temp = 0.0 if attempt == 0 else min(0.6, 0.2 * attempt)
             try:
                 if self.backend == "openai":
                     url = f"{self.base_url}/chat/completions"
-                    payload = self.build_openai_payload(prompt_text, audio_paths, system_prompt=system_prompt)
+                    payload = self.build_openai_payload(
+                        prompt_text, audio_paths, system_prompt=system_prompt, temperature=temp
+                    )
                     data = self._post_json(url, payload, {"Authorization": f"Bearer {key}"})
-                    txt = data["choices"][0]["message"]["content"]
+                    choice = data["choices"][0]
+                    last_reason = choice.get("finish_reason")
+                    msg = choice.get("message") or {}
+                    txt = msg.get("content") or ""
                 else:
                     url = f"{self.base_url}/models/{self.model}:generateContent?key={key}"
-                    payload = self.build_gemini_payload(prompt_text, audio_paths, system_prompt=system_prompt)
+                    payload = self.build_gemini_payload(
+                        prompt_text, audio_paths, system_prompt=system_prompt, temperature=temp
+                    )
                     data = self._post_json(url, payload, {})
-                    txt = data["candidates"][0]["content"]["parts"][0]["text"]
+                    cand = data["candidates"][0]
+                    last_reason = cand.get("finishReason")
+                    txt = cand["content"]["parts"][0].get("text") or ""
+                last_txt = txt
                 parsed = _parse_json_safe(txt)
                 if parsed is not None:
                     return parsed
-            except (OSError, http.client.HTTPException, KeyError, IndexError, TypeError, ValueError):
-                pass  # OSError covers HTTP errors, timeouts and dropped connections
+            except (OSError, http.client.HTTPException, KeyError, IndexError, TypeError, ValueError) as exc:
+                last_reason = type(exc).__name__
             time.sleep(min(2.0 ** attempt, 8.0))
+        tail = last_txt[-120:].replace("\n", "\\n")
+        print(
+            f"[OMNI5O Judge] JSON parse/call failed after {self.max_retries} attempts "
+            f"(finish_reason={last_reason}, len={len(last_txt)}, tail={tail!r})",
+            file=sys.stderr,
+        )
         return None
 
     # --- Method 3A: Decoupled Head 1 (Clean Raw-Audio Factuality) ------------
@@ -376,10 +412,10 @@ class GeminiJudgeClient:
             f"For each candidate, return {ask}.\n"
             "Return strict JSON (no fences):\n"
             "{\"verdicts\": [{\"id\": \"C1\", \"rubrics\": {\"R1\": \"Yes|No\", ...}, "
-            f"{own_score}\"note\": \"<short>\"}}, ...]}}"
+            f"{own_score}\"note\": \"<=6 words\"}}, ...]}}"
         )
 
-    def grade_process_batch(
+    def _grade_process_single(
         self,
         audio_path: str,
         question: str,
@@ -387,12 +423,6 @@ class GeminiJudgeClient:
         intuition: Dict[str, Any],
         rubrics: Sequence[Dict[str, Any]],
     ) -> Optional[Tuple[Dict[str, List[bool]], List[Optional[float]], List[str]]]:
-        """Grade every candidate on every rubric in one call.
-
-        Returns (passes, overall, notes): passes[rubric_id][i] is candidate i's Yes/No and overall[i]
-        is the judge's own grounding score (None if missing, and always None unless use_judge_overall).
-        Returns None if the reply is unusable.
-        """
         n = len(completions)
         prompt = self.build_process_prompt(question, completions, intuition, rubrics)
         audios = [audio_path] if (audio_path and Path(audio_path).is_file()) else []
@@ -410,6 +440,38 @@ class GeminiJudgeClient:
         if not passes and all(s is None for s in overall):
             return None
         return passes, overall, [str(v.get("note") or "")[:160] for v in verdicts]
+
+    def grade_process_batch(
+        self,
+        audio_path: str,
+        question: str,
+        completions: Sequence[str],
+        intuition: Dict[str, Any],
+        rubrics: Sequence[Dict[str, Any]],
+    ) -> Optional[Tuple[Dict[str, List[bool]], List[Optional[float]], List[str]]]:
+        """Grade every candidate on every rubric, splitting into smaller batches if truncated.
+
+        Returns (passes, overall, notes): passes[rubric_id][i] is candidate i's Yes/No and overall[i]
+        is the judge's own grounding score (None if missing, and always None unless use_judge_overall).
+        Returns None if the reply is unusable.
+        """
+        out = self._grade_process_single(audio_path, question, completions, intuition, rubrics)
+        if out is not None or len(completions) <= 2:
+            return out
+        mid = len(completions) // 2
+        left = self.grade_process_batch(audio_path, question, completions[:mid], intuition, rubrics)
+        if left is None:
+            return None
+        right = self.grade_process_batch(audio_path, question, completions[mid:], intuition, rubrics)
+        if right is None:
+            return None
+        left_p, left_o, left_n = left
+        right_p, right_o, right_n = right
+        passes = {rid: left_p[rid] + right_p[rid] for rid in left_p if rid in right_p}
+        overall = left_o + right_o
+        if not passes and all(s is None for s in overall):
+            return None
+        return passes, overall, left_n + right_n
 
     # --- Method 3B: Per-Question Rubric Evolution ----------------------------
 
