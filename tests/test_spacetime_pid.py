@@ -221,7 +221,7 @@ class TestJudgeBackendRobustness(unittest.TestCase):
             os.environ.pop("JUDGE_MAX_TOKENS", None)
             os.environ.pop("JUDGE_DISABLE_THINKING", None)
             kw = rr._create_kwargs(reasoning_effort="low", temperature=0.2)
-            self.assertEqual(kw["max_tokens"], 4096)
+            self.assertEqual(kw["max_tokens"], 8192)
             self.assertEqual(kw["temperature"], 0.2)
             self.assertEqual(kw["reasoning_effort"], "low")
             self.assertNotIn("extra_body", kw)

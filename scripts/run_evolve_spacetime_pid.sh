@@ -11,8 +11,9 @@
 #   - Local 30B-Omni / vLLM (OpenAI-compatible):
 #       JUDGE_BACKEND=openai OPENAI_BASE_URL=http://127.0.0.1:8000/v1 \
 #       RUBRIC_JUDGE_MODEL=Qwen3-Omni-30B-A3B-Instruct \
-#       JUDGE_MAX_TOKENS=4096 JUDGE_DISABLE_THINKING=false \
+#       JUDGE_MAX_TOKENS=8192 JUDGE_DISABLE_THINKING=false \
 #       bash scripts/run_evolve_spacetime_pid.sh
+#     Start vLLM with --max-model-len 32768: the prompt plus JUDGE_MAX_TOKENS must fit in it.
 #   - Dry run (print command without launching):
 #       DRY_RUN=1 GEMINI_API_KEY=dummy bash scripts/run_evolve_spacetime_pid.sh
 set -e
@@ -37,7 +38,7 @@ export DS_SKIP_CUDA_CHECK=1
 unset TORCH_CUDA_ARCH_LIST
 
 export JUDGE_BACKEND="${JUDGE_BACKEND:-gemini}"
-export JUDGE_MAX_TOKENS="${JUDGE_MAX_TOKENS:-4096}"
+export JUDGE_MAX_TOKENS="${JUDGE_MAX_TOKENS:-8192}"
 export JUDGE_DISABLE_THINKING="${JUDGE_DISABLE_THINKING:-false}"
 DRY="${DRY_RUN:-}"
 

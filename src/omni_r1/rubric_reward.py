@@ -102,7 +102,7 @@ def _create_kwargs(reasoning_effort=None, temperature: float = 0.0):
     if raw_max_tokens:
         kw["max_tokens"] = int(raw_max_tokens)
     elif backend == "openai":
-        kw["max_tokens"] = 4096
+        kw["max_tokens"] = 8192
     if reasoning_effort:
         kw["reasoning_effort"] = reasoning_effort
     if backend == "openai" and os.environ.get("JUDGE_DISABLE_THINKING", "").strip().lower() in ("1", "true", "yes"):
