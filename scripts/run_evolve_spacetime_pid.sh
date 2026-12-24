@@ -40,6 +40,8 @@ unset TORCH_CUDA_ARCH_LIST
 export JUDGE_BACKEND="${JUDGE_BACKEND:-gemini}"
 export JUDGE_MAX_TOKENS="${JUDGE_MAX_TOKENS:-8192}"
 export JUDGE_DISABLE_THINKING="${JUDGE_DISABLE_THINKING:-false}"
+# Seconds to wait for one judge request (1.5x for Call 1); a request that times out is not sent again.
+export JUDGE_TIMEOUT="${JUDGE_TIMEOUT:-120}"
 DRY="${DRY_RUN:-}"
 
 if [ -z "$DRY" ]; then

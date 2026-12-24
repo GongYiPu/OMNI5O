@@ -40,6 +40,10 @@ _rubric_path_loaded: Optional[str] = None
 _score_cache: Dict[str, float] = {}  # (id, hash(completion)) -> score
 
 
+# Seconds to wait for one judge request. A request that has used them up is not sent again: its reply
+# probably never ends, and every GPU stands still meanwhile. The caller falls back instead.
+JUDGE_TIMEOUT = float(os.environ.get("JUDGE_TIMEOUT") or 120)
+
 _client_pool = None
 _client_iter = None
 _client_lock = threading.Lock()
@@ -49,6 +53,7 @@ def _get_client():
     """Round-robin over one or more Gemini keys to spread quota/rate load.
 
     Reads GEMINI_API_KEYS (comma-separated) if set, else GEMINI_API_KEY.
+    max_retries=0: the callers retry themselves; the client would send each timed-out request twice more.
     """
     global _client_pool, _client_iter
     if _client_pool is None:
@@ -61,7 +66,8 @@ def _get_client():
             apiver = os.environ.get("TRAPI_API_VERSION", "2025-04-01-preview")
             def _tok():
                 return open(tok_file).read().strip()
-            _client_pool = [AzureOpenAI(azure_endpoint=endpoint, azure_ad_token_provider=_tok, api_version=apiver)]
+            _client_pool = [AzureOpenAI(azure_endpoint=endpoint, azure_ad_token_provider=_tok, api_version=apiver,
+                                        max_retries=0)]
             _client_iter = itertools.cycle(_client_pool)
             print(f"[rubric] TRAPI judge backend (token file {tok_file})")
         elif backend == "openai":
@@ -73,7 +79,7 @@ def _get_client():
             ).rstrip("/")
             raw = os.environ.get("OPENAI_API_KEY", "") or os.environ.get("JUDGE_API_KEY", "")
             keys = [k.strip() for k in raw.split(",") if k.strip()] or ["EMPTY"]
-            _client_pool = [OpenAI(api_key=k, base_url=base_url) for k in keys]
+            _client_pool = [OpenAI(api_key=k, base_url=base_url, max_retries=0) for k in keys]
             _client_iter = itertools.cycle(_client_pool)
             print(f"[rubric] OpenAI-compatible judge backend ({base_url}, {len(_client_pool)} key(s))")
         else:
@@ -81,7 +87,7 @@ def _get_client():
             raw = os.environ.get("GEMINI_API_KEYS", "") or os.environ.get("GEMINI_API_KEY", "")
             keys = [k.strip() for k in raw.split(",") if k.strip()] or [""]
             _client_pool = [
-                OpenAI(api_key=k, base_url="https://generativelanguage.googleapis.com/v1beta/openai/")
+                OpenAI(api_key=k, base_url="https://generativelanguage.googleapis.com/v1beta/openai/", max_retries=0)
                 for k in keys
             ]
             _client_iter = itertools.cycle(_client_pool)
@@ -331,6 +337,7 @@ def _judge_one(
         return None
     prompt = _judge_prompt(question, completion_text, rubrics, kind, intuition=intuition)
     client = _get_client()
+    start = time.monotonic()
     temps = (0.0, 0.2, 0.4, 0.6)
     for attempt in range(max_retries):
         temp = temps[min(attempt, len(temps) - 1)]
@@ -344,7 +351,7 @@ def _judge_one(
                     *media_parts,
                     {"type": "text", "text": prompt},
                 ]}],
-                timeout=120,
+                timeout=JUDGE_TIMEOUT,
                 **extra_kwargs,
             )
             choice = resp.choices[0]
@@ -361,18 +368,23 @@ def _judge_one(
             _score_cache[cache_key] = score
             return score
         except Exception as e:
+            waited = time.monotonic() - start
             msg = str(e)[:120]
             tail = raw_txt[-120:].replace("\n", "\\n")
             print(
                 f"[rubric] attempt={attempt + 1}/{max_retries} finish_reason={finish_reason} "
-                f"len={len(raw_txt)} err={msg} tail={tail!r}",
+                f"len={len(raw_txt)} waited={waited:.0f}s err={msg} tail={tail!r}",
                 file=sys.stderr, flush=True,
             )
+            if attempt + 1 == max_retries or waited > JUDGE_TIMEOUT - 1:
+                break
             if any(k in msg for k in ("429", "503", "UNAVAILABLE", "RESOURCE_EXHAUSTED")):
                 time.sleep(min(30, 2 * (2**attempt)))
                 continue
             # transient parse / network — short backoff
             time.sleep(2)
+    print(f"[rubric] gave up on an answer to {sample_id} after {waited:.0f}s: neutral score",
+          file=sys.stderr, flush=True)
     return None
 
 

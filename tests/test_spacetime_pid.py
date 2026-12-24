@@ -271,6 +271,52 @@ class TestJudgeBackendRobustness(unittest.TestCase):
         self.assertIsNotNone(parsed)
         self.assertEqual(seen_temps, [0.0, 0.2])
 
+    def _time_outs_of_failing_requests(self, seconds, error=None, reply="not json"):
+        """Time-outs of the requests sent by Call 1, Call 2 and the one-answer judge when each one fails after `seconds`."""
+        clock, sent = [0.0], []
+
+        def create(**kwargs):
+            sent[-1].append(kwargs["timeout"])
+            clock[0] += min(seconds, kwargs["timeout"])
+            if error:
+                raise error
+            msg = types.SimpleNamespace(content=reply)
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg, finish_reason="stop")])
+
+        client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create)))
+        with tempfile.NamedTemporaryFile(suffix=".wav") as wav, \
+             mock.patch.object(err, "_get_client", return_value=client), \
+             mock.patch.object(rr, "_get_client", return_value=client), \
+             mock.patch.object(rr, "JUDGE_TIMEOUT", 120.0), \
+             mock.patch.object(rr.time, "sleep", return_value=None), \
+             mock.patch.object(rr.time, "monotonic", side_effect=lambda: clock[0]):
+            rubric = {"category": "C", "criterion": "Crit", "weight": 1.0}
+            for call in (lambda: err._call1_generate_and_judge([], "m", None, 8, 1),
+                         lambda: err._call2_assign_weights((), "Q?", ["Crit"], "m", None),
+                         lambda: rr._judge_one("p-stuck", "answer", "Q?", wav.name, [rubric], "m")):
+                sent.append([])
+                self.assertIsNone(call())
+        return sent
+
+    def test_request_that_times_out_is_not_sent_again(self):
+        sent = self._time_outs_of_failing_requests(1e9, error=TimeoutError("Request timed out."))
+        self.assertEqual(sent, [[180.0], [120.0], [120.0]])
+
+    def test_quick_failures_are_still_retried(self):
+        self.assertEqual([len(s) for s in self._time_outs_of_failing_requests(5)], [4, 4, 4])
+
+    def test_judge_clients_do_not_retry_on_their_own(self):
+        made = []
+        fake = types.ModuleType("openai")
+        fake.OpenAI = fake.AzureOpenAI = lambda **kw: made.append(kw) or object()
+        for backend in ("gemini", "openai", "trapi"):
+            env = {"JUDGE_BACKEND": backend, "TRAPI_TOKEN_FILE": "t", "TRAPI_ENDPOINT": "e"}
+            with mock.patch.dict(sys.modules, {"openai": fake}), mock.patch.dict(os.environ, env), \
+                 mock.patch.object(rr, "_client_pool", None), mock.patch.object(rr, "_client_iter", None):
+                rr._get_client()
+        self.assertGreaterEqual(len(made), 3)
+        self.assertEqual({kw.get("max_retries") for kw in made}, {0})
+
 
 class TestEvolvingRubricEndToEndMocked(unittest.TestCase):
     def _make_fake_client(self, captured_messages, call1_payload=None):

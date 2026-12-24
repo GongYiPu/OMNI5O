@@ -45,7 +45,7 @@ This branch starts from the clean **AudioRubrics** codebase (`evolving_rubric_re
 - **`src/omni_r1/evolving_rubric_reward.py` & `src/omni_r1/rubric_reward.py`**:
   - Injects `INTUITION_READOUT_GUIDE` + structured readout block into Call 1 (and static fallback) with explicit guardrails: readouts are **reference only, never grading criteria**, and the original media always overrides conflicts. Call 2 (weights) stays lean with zero readout bloat.
   - Supports `--rubric_path seed` using 4 generic multimodal seed rubrics when training on new datasets without precomputed rubric JSONL.
-  - Local `30B-Omni` / vLLM (`JUDGE_BACKEND=openai`) hardening: explicit `max_tokens=8192` (`JUDGE_MAX_TOKENS`; start vLLM with `--max-model-len 32768` so that the prompt plus this limit fits), optional `JUDGE_DISABLE_THINKING=true`, `<think>...</think>` stripping before JSON parsing, temperature escalation across retries `(0.0, 0.2, 0.4, 0.6)`, and stderr failure diagnostics.
+  - Local `30B-Omni` / vLLM (`JUDGE_BACKEND=openai`) hardening: explicit `max_tokens=8192` (`JUDGE_MAX_TOKENS`; start vLLM with `--max-model-len 32768` so that the prompt plus this limit fits), optional `JUDGE_DISABLE_THINKING=true`, `<think>...</think>` stripping before JSON parsing, temperature escalation across retries `(0.0, 0.2, 0.4, 0.6)`, and stderr failure diagnostics. A request that exceeds `JUDGE_TIMEOUT` (120 s; 1.5x for Call 1) is not sent again, so a reply that never ends holds up a step for minutes, not half an hour.
 - **`scripts/run_evolve_spacetime_pid.sh` & `tests/test_spacetime_pid.py`**:
   - Unified launcher supporting both Gemini API and local OpenAI-compatible `30B-Omni` endpoints, plus `DRY_RUN=1`.
 

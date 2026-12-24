@@ -273,6 +273,7 @@ def _call1_generate_and_judge(
     max_retries: int = 4,
 ) -> Optional[Dict[str, Any]]:
     client = _get_client()
+    limit, start = 1.5 * _rr.JUDGE_TIMEOUT, time.monotonic()
     temps = (0.0, 0.2, 0.4, 0.6)
     for attempt in range(max_retries):
         temp = temps[min(attempt, len(temps) - 1)]
@@ -283,7 +284,7 @@ def _call1_generate_and_judge(
             resp = client.chat.completions.create(
                 model=model,
                 messages=messages,
-                timeout=180,
+                timeout=limit,
                 **extra_kwargs,
             )
             choice = resp.choices[0]
@@ -311,17 +312,21 @@ def _call1_generate_and_judge(
                     r["polarity"] = "positive"
             return {"new_rubrics": new_rubrics, "judgments": judgments}
         except Exception as e:
+            waited = time.monotonic() - start
             msg = str(e)[:120]
             tail = raw_txt[-120:].replace("\n", "\\n")
             print(
                 f"[evolving_rubric] call1 attempt={attempt + 1}/{max_retries} "
-                f"finish_reason={finish_reason} len={len(raw_txt)} err={msg} tail={tail!r}",
+                f"finish_reason={finish_reason} len={len(raw_txt)} waited={waited:.0f}s err={msg} tail={tail!r}",
                 file=sys.stderr, flush=True,
             )
+            if attempt + 1 == max_retries or waited > limit - 1:
+                break
             if any(k in msg for k in ("429", "503", "UNAVAILABLE", "RESOURCE_EXHAUSTED")):
                 time.sleep(min(30, 2 * (2**attempt)))
                 continue
             time.sleep(2)
+    print(f"[evolving_rubric] call1 gave up after {waited:.0f}s: static rubrics are used", file=sys.stderr, flush=True)
     return None
 
 
@@ -429,6 +434,7 @@ def _call2_assign_weights(
     K = len(kept_rubric_texts)
     messages = _build_call2_messages(question, media_parts, kept_rubric_texts, kind)
     client = _get_client()
+    limit, start = _rr.JUDGE_TIMEOUT, time.monotonic()
     temps = (0.0, 0.2, 0.4, 0.6)
     for attempt in range(max_retries):
         temp = temps[min(attempt, len(temps) - 1)]
@@ -439,7 +445,7 @@ def _call2_assign_weights(
             resp = client.chat.completions.create(
                 model=model,
                 messages=messages,
-                timeout=120,
+                timeout=limit,
                 **extra_kwargs,
             )
             choice = resp.choices[0]
@@ -457,17 +463,21 @@ def _call2_assign_weights(
                 raise ValueError("non-positive weight sum")
             return [w / total for w in weights]
         except Exception as e:
+            waited = time.monotonic() - start
             msg = str(e)[:120]
             tail = raw_txt[-120:].replace("\n", "\\n")
             print(
                 f"[evolving_rubric] call2 attempt={attempt + 1}/{max_retries} "
-                f"finish_reason={finish_reason} len={len(raw_txt)} err={msg} tail={tail!r}",
+                f"finish_reason={finish_reason} len={len(raw_txt)} waited={waited:.0f}s err={msg} tail={tail!r}",
                 file=sys.stderr, flush=True,
             )
+            if attempt + 1 == max_retries or waited > limit - 1:
+                break
             if any(k in msg for k in ("429", "503", "UNAVAILABLE", "RESOURCE_EXHAUSTED")):
                 time.sleep(min(30, 2 * (2**attempt)))
                 continue
             time.sleep(2)
+    print(f"[evolving_rubric] call2 gave up after {waited:.0f}s: equal weights are used", file=sys.stderr, flush=True)
     return None
 
 
