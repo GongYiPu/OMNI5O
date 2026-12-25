@@ -456,6 +456,33 @@ class TestWiringAndLaunchScript(unittest.TestCase):
         self.assertIn("decode_intuition_from_bottleneck", trainer_src)
         self.assertIn('kw["spacetime_pid_intuition"]', trainer_src)
 
+    def test_accuracy_reward_skips_ref_generate(self):
+        import importlib
+        import importlib.util
+
+        reward_path = REPO_ROOT / "src" / "omni_r1" / "reward.py"
+        stub_ds = types.SimpleNamespace(video_r1_reward=lambda **kw: 1.0 if kw["output_ans"] == kw["gt_ans"] else 0.0)
+        spec = importlib.util.spec_from_file_location("_test_omni_r1_reward", reward_path)
+        mod = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {"omni_r1.load_datasets": stub_ds}):
+            spec.loader.exec_module(mod)
+
+        called = []
+
+        def spy_ref_generate(_prompts):
+            called.append(True)
+            raise AssertionError("accuracy_reward must not invoke ref_generate")
+
+        with mock.patch.dict(os.environ, {"LOG_MODE": "false"}, clear=False):
+            scores = mod.accuracy_reward(
+                completions=[[{"role": "assistant", "content": "<think>ok</think><answer>B</answer>"}]],
+                kwargs_list=[{"problem_type": "multiple choice", "solution": "<answer>B</answer>"}],
+                ref_generate=spy_ref_generate,
+                reward_weight=0.9,
+            )
+        self.assertEqual(called, [])
+        self.assertEqual(scores, [0.9])
+
     def test_launch_script_dry_run_both_backends(self):
         script = REPO_ROOT / "scripts" / "run_evolve_spacetime_pid.sh"
         for env_extra in (

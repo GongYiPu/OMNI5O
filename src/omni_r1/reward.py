@@ -70,20 +70,6 @@ def accuracy_reward(
 
     rewards = []
 
-    # dummy call to satisfy GRPO trainer's ref_generate interface
-    dummy_prompt = [
-        {
-            "prompt": [
-                {
-                    "role": "user",
-                    "content": [{"type": "text", "text": "Hello!"}],
-                }
-            ]
-        }
-    ]
-    if ref_generate is not None:
-        ref_generate([dummy_prompt])
-
     for i, kwarg in enumerate(kwargs_list):
         question_type = kwarg["problem_type"]
         content = completions[i][0]["content"]
