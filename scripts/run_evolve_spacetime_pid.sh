@@ -119,7 +119,7 @@ CMD=(
     --rubric_path "$RUBRIC_PATH"
     --rubric_judge_model "$RUBRIC_JUDGE_MODEL"
     --rubric_judge_reasoning "$RUBRIC_JUDGE_REASONING"
-    --rubric_weight "${RUBRIC_WEIGHT:-0.3}"
+    --rubric_weight "${RUBRIC_WEIGHT:-0.5}"
     --rubric_neutral 0.5
     --use_evolving_rubric true
     --evolving_topk "${EVOLVING_TOPK:-5}"
@@ -127,7 +127,7 @@ CMD=(
     --evolving_system_prompt_path "${EVOLVING_SYSTEM_PROMPT_PATH:-${WORK_DIR}/data/evolving_rubric_system_prompt.md}"
     --evolving_uniform_weights "${EVOLVING_UNIFORM_WEIGHTS:-false}"
     --evolving_call_every "${EVOLVING_CALL_EVERY:-1}"
-    --overthinking_weight "${OVERTHINK_WEIGHT:-0.2}"
+    --overthinking_weight "${OVERTHINK_WEIGHT:-0.15}"
     --overthinking_lmax "${OVERTHINK_LMAX:-256}"
     --use_spacetime_pid true
     --bottleneck_layer "$BOTTLENECK_LAYER"

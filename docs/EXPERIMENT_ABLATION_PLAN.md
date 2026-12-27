@@ -23,7 +23,7 @@
 所有对比组在同一分支 `spacetime-pid-based-on-AudioRubric` 下运行，严格固定：
 - **Student**：`Qwen2.5-Omni-7B`
 - **Judge / Rubric Generator**：统一后端（推荐本地 `Qwen3-Omni-30B-A3B-Instruct` 非 Thinking 版，或云端 `gemini-3.1-pro-preview`）
-- **核心训练超参**：`BETA=0.01`、`LEARNING_RATE=1e-6`、`NUM_GENERATIONS=8`、`GRAD_ACCUM=2`、`OVERTHINK_WEIGHT=0.2`、`OVERTHINK_LMAX=256`、`RUBRIC_WEIGHT=0.3`、`MAX_STEPS=400`、相同随机种子
+- **核心训练超参**：`BETA=0.01`、`LEARNING_RATE=1e-6`、`NUM_GENERATIONS=8`、`GRAD_ACCUM=2`、`OVERTHINK_WEIGHT=0.15`、`OVERTHINK_LMAX=256`、`RUBRIC_WEIGHT=0.5`、`MAX_STEPS=400`、相同随机种子
 
 ### 2.2 对比组设置
 

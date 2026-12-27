@@ -229,7 +229,7 @@ class GRPOScriptArguments:
         metadata={"help": "Reward weight applied to the rubric reward output."},
     )
     overthinking_weight: Optional[float] = field(
-        default=0.1,
+        default=0.15,
         metadata={"help": "Reward weight for the overthinking length penalty."},
     )
     overthinking_lmax: Optional[int] = field(

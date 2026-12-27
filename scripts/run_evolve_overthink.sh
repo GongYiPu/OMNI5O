@@ -74,7 +74,7 @@ torchrun --nproc_per_node=${NPROC} --nnodes=1 --node_rank=0 \
     --rubric_path ${RUBRIC_PATH:-/rubrics/rubrics_avqa_train.jsonl} \
     --rubric_judge_model ${RUBRIC_JUDGE_MODEL:-gemini-3.1-pro-preview} \
     --rubric_judge_reasoning ${RUBRIC_JUDGE_REASONING:-low} \
-    --rubric_weight ${RUBRIC_WEIGHT:-0.3} \
+    --rubric_weight ${RUBRIC_WEIGHT:-0.5} \
     --rubric_neutral 0.5 \
     --use_evolving_rubric true \
     --evolving_topk 5 \
@@ -82,6 +82,6 @@ torchrun --nproc_per_node=${NPROC} --nnodes=1 --node_rank=0 \
     --evolving_system_prompt_path "${WORK_DIR}/data/evolving_rubric_system_prompt.md" \
     --evolving_uniform_weights false \
     --evolving_call_every 1 \
-    --overthinking_weight ${OVERTHINK_WEIGHT:-0.2} \
+    --overthinking_weight ${OVERTHINK_WEIGHT:-0.15} \
     --overthinking_lmax ${OVERTHINK_LMAX:-256} \
     ${EXTRA_ARGS:-}

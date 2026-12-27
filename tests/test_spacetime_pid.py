@@ -493,6 +493,10 @@ class TestWiringAndLaunchScript(unittest.TestCase):
             proc = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=True)
             self.assertIn("--use_spacetime_pid true", proc.stdout)
             self.assertIn("--audio_segments 3", proc.stdout)
+            self.assertIn("--stage1_acc_weight 0.9", proc.stdout)
+            self.assertIn("--stage1_format_weight 0.1", proc.stdout)
+            self.assertIn("--rubric_weight 0.5", proc.stdout)
+            self.assertIn("--overthinking_weight 0.15", proc.stdout)
 
 
 if __name__ == "__main__":
