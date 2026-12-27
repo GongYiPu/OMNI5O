@@ -43,11 +43,11 @@ class OMNI5OScriptArguments:
     training_datasets: list[str] = field(default_factory=lambda: ["task"])
 
     # Reward weights
-    stage1_acc_weight: float = field(default=1.0)
+    stage1_acc_weight: float = field(default=0.9)
     stage1_format_weight: float = field(default=0.1)
-    overthinking_weight: float = field(default=0.05)
+    overthinking_weight: float = field(default=0.10)
     overthinking_lmax: int = field(default=256)
-    omni5o_reward_weight: float = field(default=0.3)
+    omni5o_reward_weight: float = field(default=0.5)
 
     # OMNI5O Mid-Layer Bottleneck & On-Demand Speech Probe
     omni5o_enabled: bool = field(default=True)
