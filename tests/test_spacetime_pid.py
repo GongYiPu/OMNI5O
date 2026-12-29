@@ -20,10 +20,13 @@ from omni_r1.bottleneck import (
     ROLLOUT_CPMI_GUIDE,
     _carrier_image_sizes,
     _compute_frame_slices,
+    _extract_question_stem_words,
     assign_group_pmi_ranks,
+    build_nomedia_sequence,
     compute_modality_shares,
     compute_temporal_focus_mask,
     extract_intuition_log_fields,
+    extract_rollout_cpmi_summaries,
     format_intuition_readout_block,
     format_rollout_attention_tag,
     has_telemetry_leakage,
@@ -825,6 +828,110 @@ class TestCpmiAttribution(unittest.TestCase):
             for fp in err._log_fp_cache.values():
                 fp.close()
             err._log_fp_cache.clear()
+
+    def test_cpmi_filters_question_stem_and_framing_but_keeps_options(self):
+        q = "What are the main sources of sound in the audio?\nChoices:\nA. wind\nB. sewing machine\nC. tram\nD. donkey"
+        stem = _extract_question_stem_words(q)
+        self.assertIn("main", stem)
+        self.assertIn("sources", stem)
+        self.assertNotIn("tram", stem)
+        self.assertNotIn("sewing", stem)
+        self.assertNotIn("donkey", stem)
+
+        pieces = [
+            "<think>", " The", " main", " sources", " features", " presence",
+            " tram", " sewing", " donkey", ".</think>",
+        ]
+        clean_lp = [-1.0] * len(pieces)
+        nomedia_lp = [-1.0] * len(pieces)
+        for i in (2, 3, 4, 5, 6, 7):  # main, sources, features, presence, tram, sewing
+            clean_lp[i], nomedia_lp[i] = -0.3, -3.5
+        clean_lp[8], nomedia_lp[8] = -2.2, -0.7  # donkey drift (-1.5)
+        tok = self._FakeTokenizer(pieces)
+        s = summarize_rollout_token_pmi(list(range(len(pieces))), clean_lp, nomedia_lp, tok, question=q)
+        self.assertEqual([c["word"] for c in s["grounded_cues"]], ["tram", "sewing"])
+        self.assertEqual([c["word"] for c in s["prior_drift_cues"]], ["donkey"])
+
+    @unittest.skipUnless(HAS_TORCH, "PyTorch required for DeepSpeed wrapper test")
+    def test_extract_cpmi_unwraps_deepspeed_and_forces_no_cache_no_right_pad(self):
+        class _Tok:
+            unk_token_id = None
+
+            def convert_tokens_to_ids(self, s):
+                return {"<|AUDIO|>": 100, "<|audio_bos|>": 101, "<|audio_eos|>": 102}.get(s)
+
+            def batch_decode(self, id_lists, skip_special_tokens=False, clean_up_tokenization_spaces=False):
+                vocab = {1: "hi", 2: " dog", 3: " bark", 10: "<think>", 11: "</think>"}
+                return [vocab.get(int(xs[0]), "x") for xs in id_lists]
+
+        inner_cfg = types.SimpleNamespace(
+            audio_token_index=100, audio_start_token_id=101, audio_end_token_id=102
+        )
+        inner_model = types.SimpleNamespace(config=inner_cfg)
+
+        class _FakeDSWrapper:
+            def __init__(self, mod):
+                self.module = mod
+                self.config = {"zero_optimization": {"stage": 3}}
+                self.training = True
+
+            def eval(self):
+                self.training = False
+
+            def train(self, mode=True):
+                self.training = mode
+
+        ds_model = _FakeDSWrapper(inner_model)
+        captured = []
+
+        def spy_logps(m, ids, **kw):
+            captured.append((ids, kw))
+            return torch.full((ids.size(0), ids.size(1) - 1), -2.0)
+
+        # Case 1: unpadded prompt + right-padded completion mask
+        seq = torch.tensor([[1, 101, 100, 100, 102, 10, 2, 3, 11],
+                            [1, 101, 100, 100, 102, 10, 2, 3, 0]])
+        comp_mask = torch.tensor([[1, 1, 1, 1], [1, 1, 1, 0]])
+        full_mask = torch.cat([torch.ones(2, 5, dtype=torch.int), comp_mask], dim=1)
+        clean_lp = torch.full((2, 4), -0.5)
+
+        out = extract_rollout_cpmi_summaries(
+            ds_model, _Tok(), seq, 5, comp_mask,
+            clean_per_token_logps=clean_lp, get_per_token_logps_fn=spy_logps,
+            attention_mask=full_mask,
+        )
+        self.assertIsNotNone(out)
+        self.assertEqual(len(captured), 1)
+        self.assertIs(captured[0][1].get("use_cache"), False)
+        self.assertNotIn("attention_mask", captured[0][1])
+        self.assertTrue(ds_model.training)
+
+        # Case 2: left-padded prompt -> preserves left pad, NEVER adds right-pad 0s
+        full_mask_lp = torch.tensor([[0, 1, 1, 1, 1, 1, 1, 1, 1],
+                                     [1, 1, 1, 1, 1, 1, 1, 1, 0]])
+        _, _, nm_attn = build_nomedia_sequence(seq, 5, inner_cfg, _Tok(), attention_mask=full_mask_lp)
+        self.assertIsNotNone(nm_attn)
+        self.assertEqual(nm_attn.tolist(), [[0, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1]])
+
+    def test_rubric_judge_prompt_cpmi_vs_spans(self):
+        rubrics = [{"category": "G", "criterion": "Cite cue.", "weight": 1.0}]
+        p_cpmi = rr._judge_prompt(
+            "Q?", "<think>x</think>", rubrics,
+            rollout_summary={"mode": "cpmi", "cue_pmi": 2.1, "rank": 1, "group_size": 8,
+                             "grounded_cues": [{"word": "bark", "pmi": 3.5}], "prior_drift_cues": []},
+        )
+        self.assertIn("Student Perceptual PMI Attribution", p_cpmi)
+        self.assertIn("NOT guaranteed accuracy", p_cpmi)
+        self.assertNotIn("Student Attended Spans During Reasoning", p_cpmi)
+
+        p_spans = rr._judge_prompt(
+            "Q?", "<think>x</think>", rubrics,
+            rollout_summary={"mode": "rollout_spans", "media_reliance": 0.2,
+                             "visual_reliance": 0.0, "audio_reliance": 0.2,
+                             "focus": "diffuse", "head_agreement": 0.0, "spans": []},
+        )
+        self.assertIn("Student Attended Spans During Reasoning", p_spans)
+        self.assertNotIn("Student Perceptual PMI Attribution", p_spans)
 
 
 class TestWiringAndLaunchScript(unittest.TestCase):

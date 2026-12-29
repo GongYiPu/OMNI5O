@@ -1975,6 +1975,7 @@ class Qwen2VLGRPOTrainer(Trainer):
                     clean_per_token_logps=per_token_logps.detach(),
                     get_per_token_logps_fn=self._get_per_token_logps,
                     attention_mask=full_mask_cpmi,
+                    question=str(inputs[0].get("problem", "")),
                 )
                 if rollout_attention_summaries:
                     brief = " | ".join(

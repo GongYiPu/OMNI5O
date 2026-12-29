@@ -303,10 +303,18 @@ def _judge_prompt(question: str, response: str, rubrics: List[Dict[str, Any]],
             f"{readout_block}\n"
         )
     elif attn_tag:
-        intuition_section = (
-            f"\n[Student Attended Spans During Reasoning — Diagnostic Context Only, NOT a Grading Criterion]:\n"
-            f"{attn_tag}\n"
-        )
+        if isinstance(rollout_summary, dict) and rollout_summary.get("mode") == "cpmi":
+            intuition_section = (
+                "\n[Student Perceptual PMI Attribution — Diagnostic Context Only, NOT a Grading Criterion]:\n"
+                "(Positive PMI indicates words triggered by perceiving the media rather than text priors, "
+                "NOT guaranteed accuracy — verify against the attached media; negative PMI indicates text-prior drift.)\n"
+                f"{attn_tag}\n"
+            )
+        else:
+            intuition_section = (
+                f"\n[Student Attended Spans During Reasoning — Diagnostic Context Only, NOT a Grading Criterion]:\n"
+                f"{attn_tag}\n"
+            )
     else:
         intuition_section = ""
     w = JUDGE_WORDS[kind]

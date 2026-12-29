@@ -436,6 +436,7 @@ def main() -> int:
                 comp_mask,
                 clean_per_token_logps=lp_clean,
                 attention_mask=full_mask,
+                question=str(sample.get("problem", "")),
             )
         else:
             summaries = extract_rollout_attention_summaries(

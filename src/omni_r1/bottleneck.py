@@ -1039,11 +1039,31 @@ _CPMI_BOILERPLATE_WORDS = frozenset({
     "no", "none", "either", "neither", "another", "something", "anything",
     "nothing", "everything", "someone", "anyone", "there's", "that's", "it's",
     "don't", "doesn't", "didn't", "can't", "won't", "isn't", "aren't", "wasn't",
+    # Existential / discourse framing words that inflate PMI without acoustic content
+    "presence", "absence", "features", "feature", "contains", "contain",
+    "contained", "includes", "include", "included", "accompanied", "evident",
+    "associated", "characteristic", "typical", "primarily", "consists",
+    "consist", "involving", "involves", "involved", "involvement", "related",
+    "described", "describes", "describe", "caption", "event", "events",
+    "scene", "setting", "environment", "location", "place", "source",
+    "sources", "these", "those", "whose", "whereby", "performed", "perform",
 })
 
 _CPMI_XML_WORDS = frozenset({"think", "answer", "description"})
 _WORD_EDGE_RE = re.compile(r"^[^A-Za-z]+|[^A-Za-z]+$")
 _HAS_ALPHA_RE = re.compile(r"[A-Za-z]")
+_QUESTION_OPTIONS_SPLIT_RE = re.compile(
+    r"(?im)(?:^\s*(?:choices|options)\s*:|^\s*[A-F][\.\)\:]\s)"
+)
+_STEM_WORD_RE = re.compile(r"[A-Za-z]{3,}")
+
+
+def _extract_question_stem_words(question: Optional[str]) -> frozenset[str]:
+    """Return lowercase alphabetic words (len>=3) from the question stem only (options stripped)."""
+    if not question:
+        return frozenset()
+    stem = _QUESTION_OPTIONS_SPLIT_RE.split(str(question), maxsplit=1)[0]
+    return frozenset(w.lower() for w in _STEM_WORD_RE.findall(stem))
 
 
 def has_telemetry_leakage(title: str, description: str) -> bool:
@@ -1097,22 +1117,33 @@ def _default_tile_for_rollouts(
 def _collect_media_token_ids(model_config, tokenizer) -> List[int]:
     """Collect media placeholder and BOS/EOS delimiter token IDs from config + tokenizer."""
     ids: set[int] = set()
-    for attr in (
-        "audio_token_index",
-        "image_token_index",
-        "video_token_index",
-        "audio_bos_token_id",
-        "audio_eos_token_id",
-        "vision_bos_token_id",
-        "vision_eos_token_id",
-        "image_bos_token_id",
-        "image_eos_token_id",
-        "video_bos_token_id",
-        "video_eos_token_id",
-    ):
-        val = getattr(model_config, attr, None)
-        if isinstance(val, int) and val >= 0:
-            ids.add(val)
+    cfg_objs = []
+    if model_config is not None and not isinstance(model_config, dict):
+        cfg_objs.append(model_config)
+        thinker_cfg = getattr(model_config, "thinker_config", None)
+        if thinker_cfg is not None and not isinstance(thinker_cfg, dict):
+            cfg_objs.append(thinker_cfg)
+    for cfg_obj in cfg_objs:
+        for attr in (
+            "audio_token_index",
+            "image_token_index",
+            "video_token_index",
+            "audio_start_token_id",
+            "audio_end_token_id",
+            "vision_start_token_id",
+            "vision_end_token_id",
+            "audio_bos_token_id",
+            "audio_eos_token_id",
+            "vision_bos_token_id",
+            "vision_eos_token_id",
+            "image_bos_token_id",
+            "image_eos_token_id",
+            "video_bos_token_id",
+            "video_eos_token_id",
+        ):
+            val = getattr(cfg_obj, attr, None)
+            if isinstance(val, int) and val >= 0:
+                ids.add(val)
     unk_id = getattr(tokenizer, "unk_token_id", None)
     conv = getattr(tokenizer, "convert_tokens_to_ids", None)
     if callable(conv):
@@ -1144,6 +1175,8 @@ def build_nomedia_sequence(
 
     Returns `(nomedia_ids, nomedia_prompt_length, nomedia_attention_mask)` so the
     counterfactual text-only forward skips audio/vision encoders completely.
+    Never introduces right-padding 0s in `nomedia_attention_mask` (avoiding FA2
+    right-padding errors); causal masking already isolates post-EOS positions.
     """
     import torch
 
@@ -1165,8 +1198,11 @@ def build_nomedia_sequence(
     nomedia_attn = None
     if attention_mask is not None:
         p_mask = attention_mask[:, :p_len][:, keep_mask]
-        c_mask = attention_mask[:, p_len:]
-        nomedia_attn = torch.cat([p_mask, c_mask], dim=1)
+        if int((p_mask == 0).sum().item()) == 0:
+            nomedia_attn = None
+        else:
+            c_ones = torch.ones_like(prompt_completion_ids[:, p_len:], dtype=p_mask.dtype)
+            nomedia_attn = torch.cat([p_mask, c_ones], dim=1)
     return nomedia_ids, nomedia_prompt_len, nomedia_attn
 
 
@@ -1204,11 +1240,13 @@ def summarize_rollout_token_pmi(
     nomedia_logps: Sequence[float],
     tokenizer,
     n_valid: Optional[int] = None,
+    question: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Summarize token-level Conditional PMI (`log P(y|x,M) - log P(y|x\\M)`) for one rollout.
 
     Merges subword pieces into content words inside `<think>...</think>`, drops XML tags,
-    digits, short fragments, and closed-class boilerplate, then computes:
+    digits, short fragments, question-stem echo words (keeping MCQ options!), and
+    closed-class boilerplate, then computes:
       - `cue_pmi`: mean `pos_pmi` across top-5 content words (length-neutral)
       - `mean_pmi`: mean PMI across all content-word occurrences
       - `grounded_cues`: up to 4 content words with `pos_pmi >= 1.0` and `mean_pmi > 0.0`
@@ -1228,6 +1266,7 @@ def summarize_rollout_token_pmi(
             "prior_drift_cues": [],
         }
 
+    stem_words = _extract_question_stem_words(question)
     ids = [int(t) for t in list(completion_token_ids)[:n_val]]
     deltas = [float(clean_logps[i]) - float(nomedia_logps[i]) for i in range(n_val)]
     pieces = tokenizer.batch_decode(
@@ -1257,6 +1296,7 @@ def summarize_rollout_token_pmi(
                 len(low) >= 3
                 and low not in _CPMI_XML_WORDS
                 and low not in _CPMI_BOILERPLATE_WORDS
+                and low not in stem_words
                 and not any(ch.isdigit() for ch in low)
             ):
                 raw_words.append((low, cur_pmi))
@@ -1365,16 +1405,23 @@ def extract_rollout_cpmi_summaries(
     prompt_inputs: Optional[Dict[str, Any]] = None,
     tile_fn: Optional[Callable[[Dict[str, Any], int], Dict[str, Any]]] = None,
     attention_mask=None,
+    question: Optional[str] = None,
 ) -> Optional[List[Dict[str, Any]]]:
     """Extract token-level C-PMI summaries for all G rollouts in ONE text-only `no_grad` forward.
 
     Reuses `clean_per_token_logps` (`[G, T_comp]`) computed during the training forward when
     provided, so only a single short no-media forward (skipping audio/vision encoders) is added.
+    Unwraps `DeepSpeedEngine` wrappers (`model.module.config`) and always passes
+    `use_cache=False` so KV caches are never allocated and FA2 never sees right-padding errors.
     """
     import torch
 
     tok = getattr(processor, "tokenizer", processor)
-    cfg = model.config
+    base_model = getattr(model, "module", model)
+    cfg = getattr(base_model, "config", None)
+    if cfg is None or isinstance(cfg, dict):
+        raw_cfg = getattr(model, "config", None)
+        cfg = raw_cfg if (raw_cfg is not None and not isinstance(raw_cfg, dict)) else None
     n_rows = int(prompt_completion_ids.size(0))
     p_len = int(prompt_length)
     prompt_ids_0 = prompt_completion_ids[0, :p_len].tolist()
@@ -1397,7 +1444,7 @@ def extract_rollout_cpmi_summaries(
                 }
                 if get_per_token_logps_fn is not None:
                     full_clean = get_per_token_logps_fn(
-                        model, prompt_completion_ids.detach(), **fwd_kw
+                        model, prompt_completion_ids.detach(), use_cache=False, **fwd_kw
                     )
                     clean_lp = full_clean[:, p_len - 1 :]
                 else:
@@ -1412,7 +1459,9 @@ def extract_rollout_cpmi_summaries(
                 prompt_completion_ids.detach(), p_len, cfg, tok, attention_mask=attention_mask
             )
             if get_per_token_logps_fn is not None:
-                nm_kw = {"attention_mask": nomedia_attn} if nomedia_attn is not None else {}
+                nm_kw: Dict[str, Any] = {"use_cache": False}
+                if nomedia_attn is not None:
+                    nm_kw["attention_mask"] = nomedia_attn
                 full_nm = get_per_token_logps_fn(model, nomedia_ids, **nm_kw)
                 nomedia_lp = full_nm[:, nomedia_p_len - 1 :]
             else:
@@ -1432,6 +1481,7 @@ def extract_rollout_cpmi_summaries(
                 nomedia_cpu[b],
                 tok,
                 n_valid=int(n_valids[b]),
+                question=question,
             )
             for b in range(n_rows)
         ]
