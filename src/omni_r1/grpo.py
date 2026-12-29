@@ -326,9 +326,15 @@ class GRPOScriptArguments:
     # --- spacetime-pid: PID-inspired mid-layer latent readouts (Paradigm I) ---
     use_spacetime_pid: Optional[bool] = field(
         default=False,
-        metadata={"help": "Extract Student L_mid visual/audio hidden states and QK focus indices, "
-                          "decode question-free structured spacetime PID-inspired readouts on frozen ref_model, "
-                          "and pass them as reference-only context to the rubric judge."},
+        metadata={"help": "Enable spacetime-pid internal signal passed as diagnostic context "
+                          "to the rubric judge (mode controlled by --spacetime_pid_mode)."},
+    )
+    spacetime_pid_mode: Optional[str] = field(
+        default="rollout_spans",
+        metadata={"help": "Spacetime-PID internal signal form when --use_spacetime_pid is true: "
+                          "'rollout_spans' (Form II default: per-rollout semantics-free causal "
+                          "<think>->media attended spans + reliance in one early-stopped no-grad forward) "
+                          "or 'legacy_text' (prompt-level L_mid ref_model decoded captions)."},
     )
     bottleneck_layer: Optional[int] = field(
         default=-1,
@@ -390,7 +396,7 @@ def main(script_args, training_args, model_args):
     if script_args.use_spacetime_pid and not any(
         rf in script_args.reward_funcs for rf in ("evolving_rubric", "rubric")
     ):
-        print("[spacetime-pid] only 'evolving_rubric' and 'rubric' read spacetime_pid_intuition; "
+        print("[spacetime-pid] only 'evolving_rubric' and 'rubric' read spacetime-pid signals; "
               f"reward_funcs={script_args.reward_funcs} will ignore them")
     reward_funcs = []
     for func in script_args.reward_funcs:

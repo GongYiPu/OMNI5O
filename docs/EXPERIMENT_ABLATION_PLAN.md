@@ -1,8 +1,9 @@
 # `spacetime-pid-based-on-AudioRubric` 对比与消融实验设计方案
 
 > **适用分支**：`spacetime-pid-based-on-AudioRubric`（`https://github.com/GongYiPu/OMNI5O`）  
-> **核心定位**：基于 AudioRubrics 的快速 Call 1（出新 rubric + 8 rollout 逐条 Yes/No）+ 轻量 Call 2（权重）+ 静态兜底框架，在不增加 Judge 调用次数的情况下，引入受 **PID 启发（PID-inspired）** 的中层隐状态时空结构化读出（仅作 Judge **参考信息**，不作为评分准则，冲突时始终以原媒体为准）。  
-> **表述约束**：Omni 模式下的 `(z_v, z_a, z_all)` 读出为受 PID 启发的边际 + 联合三元组，**不是**严格的四项数值 PID 分解（`z_v`、`z_a` 各自仍可能包含冗余信息 `R`，`z_all` 用于承载协同 `S` 及与单模态读出的防劫持对照）。
+> **当前默认形态（Form II，`--spacetime_pid_mode rollout_spans`）**：基于 `Lab696` 失败归因（7B 弱层语义文本 `z_*` 在 43% 的样本上触发 `used_ids == []` 零梯度坍缩并诱导 30B Judge 反判 GT），分支默认已切换为 **rollout 级、零语义词的因果 `<think> → media` 注意力遥测**（仅包含注意力聚焦时段/区域占比、去 sink 后的媒体依赖度%、聚焦锐度、头一致性及 Omni 模态占比），挂在每条候选 `T1..T8` 的 header 上，仅需一次早停 `no_grad` 前向（零 `ref_model.generate()` 开销），并内置 `has_telemetry_leakage` 硬过滤。原 Paradigm I 文本读出保留为 `--spacetime_pid_mode legacy_text` 仅作对照消融。  
+> **前置验证门控**：正式全量训练前，先用 [verify_form2_transferable.py](file:///Users/gongyipu/Desktop/OMNI5O/scripts/verify_form2_transferable.py) 在真实 Student（`Qwen2.5-Omni-7B` `G=8`）与真实 Judge 上完成 `A0_baseline` vs `A2_form2` vs `A3_shuffled` 4-gate 对齐检验。  
+> **表述约束**：Omni 模式下的 `(alpha_v, alpha_a)` 及旧版 `legacy_text` `(z_v, z_a, z_all)` 均表述为受 **PID 启发（PID-inspired）**，**不是**严格的四项数值 PID 分解。
 
 ---
 

@@ -31,7 +31,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from omni_r1.bottleneck import INTUITION_READOUT_GUIDE, format_intuition_readout_block
+from omni_r1.bottleneck import (
+    INTUITION_READOUT_GUIDE,
+    format_intuition_readout_block,
+    format_rollout_attention_tag,
+)
 
 # Lazy import of OpenAI client to avoid hard dep at module load.
 _client_cache: Optional[Any] = None
@@ -284,18 +288,27 @@ def _media_parts(path: str, kind: str = "audio") -> Tuple[Dict[str, Any], ...]:
 
 
 def _judge_prompt(question: str, response: str, rubrics: List[Dict[str, Any]],
-                  kind: str = "audio", intuition: Optional[Dict[str, Any]] = None) -> str:
+                  kind: str = "audio", intuition: Optional[Dict[str, Any]] = None,
+                  rollout_summary: Optional[Dict[str, Any]] = None) -> str:
     rubric_text = "\n".join(
         f"R{i+1} ({c['category']}, weight {c['weight']:.2f}): {c['criterion']}"
         for i, c in enumerate(rubrics)
     )
     readout_block = format_intuition_readout_block(intuition)
-    intuition_section = (
-        f"\n[Student Internal Perceptual Readouts — Reference Only, NOT Grading Criteria]:\n"
-        f"{INTUITION_READOUT_GUIDE}\n\n"
-        f"{readout_block}\n"
-        if readout_block else ""
-    )
+    attn_tag = format_rollout_attention_tag(rollout_summary)
+    if readout_block:
+        intuition_section = (
+            f"\n[Student Internal Perceptual Readouts — Reference Only, NOT Grading Criteria]:\n"
+            f"{INTUITION_READOUT_GUIDE}\n\n"
+            f"{readout_block}\n"
+        )
+    elif attn_tag:
+        intuition_section = (
+            f"\n[Student Attended Spans During Reasoning — Diagnostic Context Only, NOT a Grading Criterion]:\n"
+            f"{attn_tag}\n"
+        )
+    else:
+        intuition_section = ""
     w = JUDGE_WORDS[kind]
     return f"""You are an expert {w['noun']} response evaluator. {w['perceive']}, read the question, candidate response, and {len(rubrics)} binary rubrics. For each rubric, decide whether the candidate response satisfies it (Yes) or not (No).
 
@@ -322,10 +335,13 @@ def _judge_one(
     reasoning_effort: Optional[str] = None,
     kind: str = "audio",
     intuition: Optional[Dict[str, Any]] = None,
+    rollout_summary: Optional[Dict[str, Any]] = None,
 ) -> Optional[float]:
     """Run the judge on one (sample, completion) pair. Returns Σ w_k · 1[Yes_k] or None on failure."""
     readout_block = format_intuition_readout_block(intuition)
-    readout_sig = hashlib.sha1(readout_block.encode("utf-8")).hexdigest()[:8] if readout_block else ""
+    attn_tag = format_rollout_attention_tag(rollout_summary)
+    sig_src = readout_block or attn_tag
+    readout_sig = hashlib.sha1(sig_src.encode("utf-8")).hexdigest()[:8] if sig_src else ""
     cache_key = f"{sample_id}|{readout_sig}|{hash(completion_text)}"
     if cache_key in _score_cache:
         return _score_cache[cache_key]
@@ -335,7 +351,10 @@ def _judge_one(
         media_parts = _media_parts(media_path, kind)
     except Exception:
         return None
-    prompt = _judge_prompt(question, completion_text, rubrics, kind, intuition=intuition)
+    prompt = _judge_prompt(
+        question, completion_text, rubrics, kind,
+        intuition=intuition, rollout_summary=rollout_summary,
+    )
     client = _get_client()
     start = time.monotonic()
     temps = (0.0, 0.2, 0.4, 0.6)
@@ -422,7 +441,8 @@ def rubric_reward(
         completion_text = completions[i][0]["content"]
         media_path, kind = _media_of(kw, rec)
         tasks.append((i, sample_id, completion_text, kw.get("problem", ""),
-                      media_path, kind, rec["rubrics"], kw.get("spacetime_pid_intuition")))
+                      media_path, kind, rec["rubrics"], kw.get("spacetime_pid_intuition"),
+                      kw.get("rollout_attention_summary")))
 
     if not tasks:
         return rewards
@@ -430,8 +450,8 @@ def rubric_reward(
     with ThreadPoolExecutor(max_workers=rubric_workers) as ex:
         fut_to_idx = {
             ex.submit(_judge_one, sid, ct, q, mp, rb, rubric_judge_model,
-                      4, eff_reasoning, kind, intuition): i
-            for (i, sid, ct, q, mp, kind, rb, intuition) in tasks
+                      4, eff_reasoning, kind, intuition, rollout_summary): i
+            for (i, sid, ct, q, mp, kind, rb, intuition, rollout_summary) in tasks
         }
         for fut in as_completed(fut_to_idx):
             idx = fut_to_idx[fut]

@@ -33,33 +33,41 @@
 
 ## ✨ Branch: `spacetime-pid-based-on-AudioRubric`
 
-This branch starts from the clean **AudioRubrics** codebase (`evolving_rubric_reward`: fast Call 1 returning `new_rubrics + judgments` + lean Call 2 returning scalar weights + static fallback) and adds the Paradigm I **PID-inspired mid-layer spacetime latent readouts** from `OMNI5O/spacetime-pid` as **extra reference-only Judge context** (not grading criteria).
+This branch starts from the clean **AudioRubrics** codebase (`evolving_rubric_reward`: fast Call 1 returning `new_rubrics + judgments` + lean Call 2 returning scalar weights + static fallback) and defaults `--use_spacetime_pid true` to **Form II (`--spacetime_pid_mode rollout_spans`)**: per-rollout, **semantics-free** causal `<think> → media` attention telemetry attached to each candidate header `T1..T8` — eliminating `Lab696`'s weak-layer decoded-text pollution while running in a single early-stopped `no_grad` forward (zero `ref_model.generate()` calls).
 
 ### What Is Added
-- **`src/omni_r1/evidence.py` & `src/omni_r1/bottleneck.py`**:
-  - Backwards-compatible `QKRecorder` superset (`keep_hidden`, upstream Qwen2.5/Qwen3 RoPE support).
-  - Single early-stopped Student prompt forward extracting middle-layer (`L_mid ≈ N/3`, e.g., `L9` for 7B) visual/audio hidden states, QK modality shares `(alpha_v, alpha_a)`, and non-sink QK focus indices (`L_qk ≈ [0.25N, 0.33N, 0.67N]`).
-  - Frozen `ref_model` decoding (separate ZeRO-3 gather) into pure structured text readouts (no PNG):
-    - **Audio-only**: `z_all`, `3×` segmented `audio_timeline`, `z_focus` (top-35% attended frames), and conditional `z_speech` probe.
-    - **Omni (image/video + audio)**: **PID-inspired** unimodal/joint triplet `(z_v [+ z_v_focus or visual_timeline], z_a [+ audio_timeline], z_all)` plus QK modality shares `(alpha_v, alpha_a)`. *(Strictly described as PID-inspired rather than exact 4-way numeric PID decomposition.)*
-- **`src/omni_r1/evolving_rubric_reward.py` & `src/omni_r1/rubric_reward.py`**:
-  - Injects `INTUITION_READOUT_GUIDE` + structured readout block into Call 1 (and static fallback) with explicit guardrails: readouts are **reference only, never grading criteria**, and the original media always overrides conflicts. Call 2 (weights) stays lean with zero readout bloat.
-  - Supports `--rubric_path seed` using 4 generic multimodal seed rubrics when training on new datasets without precomputed rubric JSONL.
-  - Local `30B-Omni` / vLLM (`JUDGE_BACKEND=openai`) hardening: explicit `max_tokens=8192` (`JUDGE_MAX_TOKENS`; start vLLM with `--max-model-len 32768` so that the prompt plus this limit fits), optional `JUDGE_DISABLE_THINKING=true`, `<think>...</think>` stripping before JSON parsing, temperature escalation across retries `(0.0, 0.2, 0.4, 0.6)`, and stderr failure diagnostics. A request that exceeds `JUDGE_TIMEOUT` (120 s; 1.5x for Call 1) is not sent again, so a reply that never ends holds up a step for minutes, not half an hour.
-- **`scripts/run_evolve_spacetime_pid.sh` & `tests/test_spacetime_pid.py`**:
-  - Unified launcher supporting both Gemini API and local OpenAI-compatible `30B-Omni` endpoints, plus `DRY_RUN=1`.
+- **Form II (`--spacetime_pid_mode rollout_spans`, default) in `src/omni_r1/bottleneck.py` & `src/omni_r1/trainer/grpo_trainer.py`**:
+  - Extracts exact post-RoPE causal `<think> → prefix` attention (BOS and initial `k_sink=2` audio sinks + massive-activation norms removed) across `L_qk` in **one** early-stopped `no_grad` forward inside `unwrap_model_for_generation(model)`.
+  - Produces **zero** Student-decoded semantic words per rollout: only attended time ranges / normalized spatial boxes + share (%), total non-sink media reliance (%) vs text tokens, focus sharpness (`sharp | moderate | diffuse`), cross-head agreement, and Omni `(visual%, audio%)` modality share.
+  - Injects each rollout's tag onto its own `--- T{i} [...] ---` header in Call 1 (Call 2 stays lean) and runs a programmatic leakage filter (`has_telemetry_leakage`) dropping any Judge-authored rubric that references internal telemetry terms.
+- **Legacy Paradigm I ablation (`--spacetime_pid_mode legacy_text`)**:
+  - Retains the prompt-level `L_mid` hidden-state decoding path (`z_all`, `audio_timeline`, `z_focus`, `z_v`, `z_a`, `z_speech`) on frozen `ref_model` for controlled ablation only.
+- **Real-training-aligned verification script (`scripts/verify_form2_transferable.py`)**:
+  - Evaluates `A0_baseline` vs `A2_form2` vs `A3_shuffled` (and optional `A1_legacy_text`) on real `Qwen2.5-Omni-7B` `G=8` rollouts and the real Judge endpoint using exact production `_evolve_one_prompt`, checking 4 objective gates (`zero_disc_rate`, zero raw telemetry leak, within-group correlation with counterfactual acoustic grounding `ΔlogP(y|audio) - logP(y|muted)`, and extraction latency).
+- **Local `30B-Omni` / vLLM (`JUDGE_BACKEND=openai`) hardening**:
+  - Explicit `max_tokens=8192` (`JUDGE_MAX_TOKENS`; start vLLM with `--max-model-len 32768`), optional `JUDGE_DISABLE_THINKING=true`, `<think>...</think>` stripping before JSON parsing, temperature escalation across retries `(0.0, 0.2, 0.4, 0.6)`, and no resend on timeout (`JUDGE_TIMEOUT=120`, 1.5x for Call 1).
+- **Default reward weights**: `(accuracy=0.9, format=0.1, evolving_rubric=0.5, overthinking=0.15)`.
 
 ### Quick Launch
 
 ```bash
-# Gemini API
-GEMINI_API_KEY=... bash scripts/run_evolve_spacetime_pid.sh
+# 1. Recommended gate: verify Form II on real Student + real Judge BEFORE full training
+JUDGE_BACKEND=openai OPENAI_BASE_URL=http://127.0.0.1:8000/v1 \
+  RUBRIC_JUDGE_MODEL=Qwen3-Omni-30B-A3B-Instruct \
+  python3 scripts/verify_form2_transferable.py \
+    --model_path /path/to/Qwen2.5-Omni-7B \
+    --dataset_json /path/to/avqa/train_with_rubrics.json \
+    --rubric_path /path/to/rubrics_avqa_train.jsonl \
+    --num_samples 24 --target_all_correct 12
 
-# Local 30B-Omni vLLM
+# 2. Training (Form II default: --spacetime_pid_mode rollout_spans)
 JUDGE_BACKEND=openai OPENAI_BASE_URL=http://127.0.0.1:8000/v1 \
   RUBRIC_JUDGE_MODEL=Qwen3-Omni-30B-A3B-Instruct \
   JUDGE_MAX_TOKENS=8192 JUDGE_DISABLE_THINKING=false \
   bash scripts/run_evolve_spacetime_pid.sh
+
+# Gemini API
+GEMINI_API_KEY=... bash scripts/run_evolve_spacetime_pid.sh
 ```
 
 ---

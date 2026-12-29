@@ -15,9 +15,18 @@ from __future__ import annotations
 import inspect
 import math
 import re
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+import statistics
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from omni_r1.evidence import QKRecorder, StopForward, audio_token_counts, build_token_meta, question_positions
+from omni_r1.evidence import (
+    QKRecorder,
+    StopForward,
+    audio_token_counts,
+    build_token_meta,
+    question_positions,
+    reasoning_span,
+    resolve_cards,
+)
 
 NEUTRAL_AUDIO_PROMPT_P0 = "Describe the exact sounds, music, or speech heard in 8 to 20 words."
 SEGMENT_AUDIO_PROMPT = (
@@ -911,3 +920,549 @@ def extract_intuition_log_fields(intuition: Optional[Dict[str, Any]]) -> Dict[st
         if val is not None and val != "" and val != []:
             out[key] = val
     return out
+
+
+# =============================================================================
+# Form II (default): Rollout-level semantics-free causal attention telemetry
+# =============================================================================
+
+SPACETIME_PID_MODES = ("rollout_spans", "legacy_text")
+
+ROLLOUT_ATTENTION_TAG_FORBIDDEN_TERMS = (
+    "attended audio",
+    "attended video",
+    "attended image",
+    "audio reliance",
+    "visual reliance",
+    "media reliance",
+    "sharp focus",
+    "moderate focus",
+    "diffuse focus",
+    "head agreement",
+    "modality share",
+    "attention telemetry",
+    "qk ",
+)
+
+_LEGACY_READOUT_FORBIDDEN_TERMS = (
+    "z_all",
+    "z_focus",
+    "z_v",
+    "z_a",
+    "z_speech",
+    "audio_timeline",
+    "visual_timeline",
+)
+
+ROLLOUT_ATTENTION_GUIDE = (
+    "[How to Use Per-Rollout Student Attention Telemetry]:\n"
+    "Each candidate header T1..T8 includes semantics-free telemetry measured directly from that specific "
+    "rollout's causal <think>-to-media attention during generation (after removing attention-sink tokens):\n"
+    "- attended <audio/video/image>: the top time intervals (in seconds) or normalized spatial boxes [x0,y0,x1,y1] "
+    "where T_i concentrated its media attention, with each span's share (%) of T_i's media attention.\n"
+    "- <audio/visual/media> reliance: percentage of T_i's non-sink causal <think> attention landing on media tokens "
+    "versus text tokens, plus focus sharpness (sharp / moderate / diffuse) and cross-head agreement. Compare reliance "
+    "relatively across T1..T8 within the same group rather than against a fixed universal cutoff.\n"
+    "- modality share (for audio-visual inputs): visual=% vs audio=% split of T_i's media attention.\n"
+    "How to apply this when generating rubrics and judging T1..T8:\n"
+    "1. Cross-check each rollout's attended timestamps/regions against what YOU hear/see in the attached original media "
+    "at those timestamps: genuine perceptual reasoning attends to the interval/region containing the decisive cue and "
+    "accurately describes it.\n"
+    "2. Spot text-prior guessing and post-hoc fabrication: if a rollout reaches the right answer or claims specific cues "
+    "while showing diffuse / much lower media reliance than sibling rollouts or attending only to silent/irrelevant "
+    "intervals, scrutinize whether its reasoning is generic option-driven guessing rather than grounded perception.\n"
+    "3. Treat telemetry as diagnostic context, NOT a standalone pass/fail rule, and NEVER mention internal telemetry terms "
+    "(attended audio/video/image, audio/visual/media reliance, sharp/moderate/diffuse focus, head agreement, modality share) "
+    "inside any rubric title or description."
+)
+
+
+def has_telemetry_leakage(title: str, description: str) -> bool:
+    """Return True if a Judge-authored rubric leaks internal telemetry or readout names."""
+    blob = f"{title or ''} {description or ''}".lower()
+    if any(term in blob for term in ROLLOUT_ATTENTION_TAG_FORBIDDEN_TERMS):
+        return True
+    for term in _LEGACY_READOUT_FORBIDDEN_TERMS:
+        if re.search(rf"\b{re.escape(term)}\b", blob):
+            return True
+    return False
+
+
+_ROLLOUT_REPEAT_VISUAL_KEYS = (
+    "pixel_values",
+    "image_grid_thw",
+    "pixel_values_videos",
+    "video_grid_thw",
+    "video_second_per_grid",
+)
+
+
+def _default_tile_for_rollouts(prompt_inputs: Dict[str, Any], n_rows: int) -> Dict[str, Any]:
+    """Tile prompt_inputs to batch size n_rows for standalone unpatched forwards."""
+    out = dict(prompt_inputs)
+    if n_rows <= 1:
+        return out
+    try:
+        import torch
+    except ImportError:
+        return out
+    for key in _ROLLOUT_REPEAT_VISUAL_KEYS:
+        v = out.get(key)
+        if v is not None:
+            out[key] = v.repeat(n_rows, *([1] * (v.dim() - 1))) if isinstance(v, torch.Tensor) else list(v) * n_rows
+    for key in ("input_features", "feature_attention_mask"):
+        v = out.get(key)
+        if isinstance(v, torch.Tensor) and v.dim() >= 1 and v.size(0) == 1:
+            out[key] = v.repeat(n_rows, *([1] * (v.dim() - 1)))
+    return out
+
+
+def summarize_rollout_causal_attention(
+    layers_qk: Sequence[Tuple[Any, Any]],
+    r_pos: Sequence[int],
+    metas: Sequence[Any],
+    seq_len: int,
+    token_norms: Optional[Sequence[float]] = None,
+    k_sink: int = 2,
+    sink_factor: float = 8.0,
+    keep_frac: float = 0.22,
+    max_spans: int = 3,
+) -> Dict[str, Any]:
+    """Summarize causal <think> -> prefix attention for one rollout without decoded text.
+
+    Computes exact post-RoPE causal softmax P(key | query) over 0 <= key <= query with
+    attention-sink keys removed, yielding:
+      - media_reliance / visual_reliance / audio_reliance (share of total non-sink attention)
+      - alpha_v / alpha_a (for Omni inputs containing both visual and audio tokens)
+      - entropy / top_mass / head_agreement / focus ('sharp' | 'moderate' | 'diffuse')
+      - top attended spans (time ranges and/or normalized spatial boxes) via resolve_cards.
+
+    Supports both PyTorch tensors (q: [H, L, d], k: [H_kv, L, d]) and nested Python lists.
+    """
+    metas = list(metas)
+    if not metas or not layers_qk or seq_len <= 0:
+        return {}
+    rp = [int(t) for t in r_pos if 0 <= int(t) < int(seq_len)]
+    if not rp:
+        return {}
+
+    l_max = max(rp) + 1
+    valid_metas = [m for m in metas if 0 <= int(m.token_index) < l_max]
+    if not valid_metas:
+        return {}
+
+    sink_set: set[int] = set()
+    if int(seq_len) > 4:
+        sink_set.add(0)
+    if token_norms is not None:
+        norms_prefix = [float(x) for x in list(token_norms)[:l_max]]
+        med = statistics.median(norms_prefix) if norms_prefix else 0.0
+        if med > 0:
+            sink_set.update(
+                idx for idx, val in enumerate(norms_prefix) if val > float(sink_factor) * med
+            )
+
+    grouped_audio: Dict[int, List[Any]] = {}
+    for m in valid_metas:
+        if m.modality == "audio":
+            grouped_audio.setdefault(int(m.item), []).append(m)
+    initial_audio_sinks: set[int] = set()
+    for group in grouped_audio.values():
+        if len(group) > int(k_sink) and int(k_sink) > 0:
+            group_sorted = sorted(group, key=lambda mm: int(mm.token_index))
+            for sm in group_sorted[: int(k_sink)]:
+                initial_audio_sinks.add(int(sm.token_index))
+                sink_set.add(int(sm.token_index))
+
+    mp = [int(m.token_index) for m in valid_metas]
+    if all(idx in sink_set for idx in mp):
+        non_init = [idx for idx in mp if idx not in initial_audio_sinks]
+        if non_init:
+            for idx in non_init:
+                sink_set.discard(idx)
+        else:
+            for idx in mp:
+                sink_set.discard(idx)
+
+    vis_local = [i for i, m in enumerate(valid_metas) if m.modality in ("image", "video")]
+    aud_local = [i for i, m in enumerate(valid_metas) if m.modality == "audio"]
+    has_vis = len(vis_local) > 0
+    has_aud = len(aud_local) > 0
+
+    first_q = layers_qk[0][0]
+    n_layers = len(layers_qk)
+    n_m = len(valid_metas)
+    media_raw = [0.0] * n_m
+    head_weights: List[List[float]] = []
+    vis_rel_sum = 0.0
+    aud_rel_sum = 0.0
+    head_count_total = 0
+
+    if hasattr(first_q, "detach"):
+        import torch
+
+        dev = first_q.device
+        rp_t = torch.as_tensor(rp, dtype=torch.long, device=dev)
+        mp_t = torch.as_tensor(mp, dtype=torch.long, device=dev)
+        key_idx = torch.arange(l_max, device=dev)
+        causal_ok = key_idx[None, :] <= rp_t[:, None]  # [n_r, l_max]
+        sink_mask = torch.zeros(l_max, dtype=torch.bool, device=dev)
+        for s_idx in sink_set:
+            if 0 <= s_idx < l_max:
+                sink_mask[s_idx] = True
+        allowed = causal_ok & (~sink_mask[None, :])
+        empty_row = ~allowed.any(dim=-1, keepdim=True)
+        eff_allowed = torch.where(empty_row, causal_ok, allowed)  # [n_r, l_max]
+
+        media_acc = torch.zeros(n_m, dtype=torch.float32, device=dev)
+        for q, k in layers_qk:
+            h_q, _, d = q.shape
+            h_kv = k.shape[0]
+            rep = max(1, h_q // h_kv)
+            kv_idx = [h // rep for h in range(h_q)]
+            q_r = q[:, rp_t, :].float()
+            k_pref = k[kv_idx, :l_max, :].float()
+            logits = (q_r @ k_pref.transpose(-1, -2)) / math.sqrt(d)  # [H, n_r, l_max]
+            logits = logits.masked_fill(~eff_allowed[None, :, :], float("-inf"))
+            probs = torch.softmax(logits, dim=-1)  # [H, n_r, l_max]
+            head_full = probs.mean(dim=1)          # [H, l_max]
+            head_media = head_full[:, mp_t]        # [H, n_m]
+            media_acc = media_acc + head_media.sum(dim=0)
+            if has_vis:
+                vis_rel_sum += float(head_media[:, vis_local].sum().item())
+            if has_aud:
+                aud_rel_sum += float(head_media[:, aud_local].sum().item())
+            head_count_total += int(h_q)
+            hm_norm = head_media / head_media.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+            head_weights.extend(hm_norm.detach().cpu().tolist())
+        media_raw = (media_acc / float(max(1, head_count_total))).detach().cpu().tolist()
+    else:
+        sink_ok = [idx not in sink_set for idx in range(l_max)]
+        for q, k in layers_qk:
+            h_q = len(q)
+            h_kv = len(k)
+            rep = max(1, h_q // h_kv)
+            d = len(q[0][0])
+            scale = 1.0 / math.sqrt(d)
+            n_r = len(rp)
+            for h in range(h_q):
+                qh = q[h]
+                kh = k[h // rep]
+                head_full = [0.0] * l_max
+                for qpos in rp:
+                    qr = qh[qpos]
+                    cand_keys = [j for j in range(qpos + 1) if sink_ok[j]]
+                    if not cand_keys:
+                        cand_keys = list(range(qpos + 1))
+                    logits = [sum(qr[c] * kh[j][c] for c in range(d)) * scale for j in cand_keys]
+                    probs = _softmax_1d(logits)
+                    inv_r = 1.0 / float(n_r)
+                    for j, p in zip(cand_keys, probs):
+                        head_full[j] += p * inv_r
+                hm = [head_full[idx] for idx in mp]
+                for i_m, v in enumerate(hm):
+                    media_raw[i_m] += v
+                if has_vis:
+                    vis_rel_sum += sum(hm[i_m] for i_m in vis_local)
+                if has_aud:
+                    aud_rel_sum += sum(hm[i_m] for i_m in aud_local)
+                hm_sum = sum(hm)
+                head_weights.append([v / hm_sum for v in hm] if hm_sum > 1e-12 else [0.0] * n_m)
+                head_count_total += 1
+        if head_count_total > 0:
+            media_raw = [v / float(head_count_total) for v in media_raw]
+
+    denom_h = float(max(1, head_count_total))
+    vis_reliance = vis_rel_sum / denom_h if has_vis else 0.0
+    aud_reliance = aud_rel_sum / denom_h if has_aud else 0.0
+    media_reliance = max(0.0, min(1.0, vis_reliance + aud_reliance))
+
+    if has_vis and has_aud:
+        denom_va = vis_reliance + aud_reliance
+        alpha_v: Optional[float] = (vis_reliance / denom_va) if denom_va > 1e-9 else 0.5
+        alpha_a: Optional[float] = 1.0 - alpha_v
+    else:
+        alpha_v = None
+        alpha_a = None
+
+    # Zero out sink media positions cleanly before normalization/entropy/card resolution.
+    w_unnorm = [0.0 if int(m.token_index) in sink_set else max(0.0, float(v)) for m, v in zip(valid_metas, media_raw)]
+    total_w = sum(w_unnorm)
+    active_flags = [int(m.token_index) not in sink_set for m in valid_metas]
+    n_eff = sum(1 for flag in active_flags if flag)
+    if total_w > 1e-12:
+        w = [v / total_w for v in w_unnorm]
+    elif n_eff > 0:
+        w = [(1.0 / float(n_eff)) if flag else 0.0 for flag in active_flags]
+    else:
+        w = [1.0 / float(n_m)] * n_m
+        n_eff = n_m
+
+    entropy = (
+        -sum(x * math.log(x) for x in w if x > 1e-12) / math.log(n_eff)
+        if n_eff > 1
+        else 0.0
+    )
+    entropy = max(0.0, min(1.0, entropy))
+
+    n_time_intervals = len(
+        {(m.modality, m.item, m.start, m.end) for m in valid_metas if m.start is not None}
+    )
+    eff_keep = max(0.10, min(0.35, float(keep_frac)))
+    adaptive_top_k = max(4, min(40, int(round(eff_keep * (n_time_intervals or n_m)))))
+    resolver_cfg = {
+        "top_k": adaptive_top_k,
+        "top_t": max(2, min(4, int(round(eff_keep * max(1, n_time_intervals))))),
+        "min_mass": 0.04,
+        "nms_iou": 0.5,
+        "audio_gap": 0.15,
+        "audio_pad": 0.08,
+        "max_cards": int(max_spans),
+    }
+    cards = resolve_cards(w, valid_metas, head_weights=head_weights, token_norms=None, cfg=resolver_cfg)
+
+    top_mass = min(1.0, sum(float(c.score.get("mass", 0.0)) for c in cards))
+    head_agreement = (
+        sum(float(c.score.get("head_agreement", 0.0)) * float(c.score.get("mass", 0.0)) for c in cards)
+        / top_mass
+        if top_mass > 1e-9
+        else 0.0
+    )
+    if cards and (entropy <= 0.78 or top_mass >= 0.45):
+        focus = "sharp"
+    elif cards and (entropy <= 0.90 or top_mass >= 0.28):
+        focus = "moderate"
+    else:
+        focus = "diffuse"
+
+    spans_out: List[Dict[str, Any]] = []
+    for c in cards:
+        anc = c.anchor or {}
+        spans_out.append({
+            "modality": c.modality,
+            "start": round(float(anc["start"]), 2) if anc.get("start") is not None else None,
+            "end": round(float(anc["end"]), 2) if anc.get("end") is not None else None,
+            "bbox_norm": [round(float(x), 2) for x in anc["bbox_norm"]] if anc.get("bbox_norm") else None,
+            "mass": round(float(c.score.get("mass", 0.0)), 4),
+            "head_agreement": round(float(c.score.get("head_agreement", 0.0)), 4),
+        })
+
+    return {
+        "mode": "rollout_spans",
+        "n_think_tokens": len(rp),
+        "media_reliance": round(media_reliance, 4),
+        "visual_reliance": round(vis_reliance, 4),
+        "audio_reliance": round(aud_reliance, 4),
+        "alpha_v": round(alpha_v, 4) if alpha_v is not None else None,
+        "alpha_a": round(alpha_a, 4) if alpha_a is not None else None,
+        "entropy": round(entropy, 4),
+        "top_mass": round(top_mass, 4),
+        "head_agreement": round(head_agreement, 4),
+        "focus": focus,
+        "spans": spans_out,
+    }
+
+
+def extract_rollout_attention_summaries(
+    model,
+    processor,
+    prompt_completion_ids,
+    attention_mask,
+    prompt_inputs: Dict[str, Any],
+    prompt_length: int,
+    completion_mask,
+    process_kwargs: Optional[Dict[str, Any]] = None,
+    l_mid: Optional[int] = None,
+    l_qk: Optional[Sequence[int]] = None,
+    keep_frac: float = 0.22,
+    k_sink: int = 2,
+    sink_factor: float = 8.0,
+    max_spans: int = 3,
+    recorder: Optional[QKRecorder] = None,
+    tile_fn: Optional[Callable[[Dict[str, Any], int], Dict[str, Any]]] = None,
+) -> Optional[List[Dict[str, Any]]]:
+    """Extract Form II per-rollout causal attention summaries in ONE early-stopped forward.
+
+    Uses zero `generate()` calls and produces zero decoded semantic vocabulary words.
+    Returns a list of summary dicts (one per row in prompt_completion_ids), or None
+    if no media tokens exist in the prompt.
+    """
+    import torch
+
+    tok = getattr(processor, "tokenizer", processor)
+    cfg = model.config
+    token_ids = {
+        k: getattr(cfg, attr)
+        for k, attr in (
+            ("image", "image_token_index"),
+            ("video", "video_token_index"),
+            ("audio", "audio_token_index"),
+        )
+        if getattr(cfg, attr, None) is not None
+    }
+    num_layers = getattr(cfg, "num_hidden_layers", None) or len(_decoder_layers(model))
+    _, qk_layers = resolve_layers(num_layers, l_mid=l_mid, l_qk=l_qk)
+
+    rec = recorder if recorder is not None else QKRecorder(
+        model, qk_layers, all_rows=True, stop_early=True
+    )
+    was_training = model.training
+    try:
+        n_rows = int(prompt_completion_ids.size(0))
+        tiler = tile_fn if tile_fn is not None else _default_tile_for_rollouts
+        tiled = tiler(prompt_inputs, n_rows)
+        forward_kwargs = {
+            k: v for k, v in tiled.items()
+            if k not in ("input_ids", "attention_mask", "second_per_grid_ts")
+        }
+        model.eval()
+        with torch.no_grad(), rec:
+            try:
+                model(
+                    input_ids=prompt_completion_ids,
+                    attention_mask=attention_mask,
+                    use_cache=False,
+                    **forward_kwargs,
+                )
+            except StopForward:
+                pass
+
+        layers = sorted(rec.qk)
+        if not layers:
+            return None
+        sink_layer = min(rec.norms) if rec.norms else None
+
+        prompt_ids_0 = prompt_completion_ids[0, :prompt_length].tolist()
+        if not any(int(t) in set(token_ids.values()) for t in prompt_ids_0):
+            return None
+
+        image_proc = (
+            getattr(processor, "image_processor", None)
+            or getattr(processor, "omni_processor", None)
+        )
+        fam = prompt_inputs.get("feature_attention_mask")
+        grid = lambda key: (  # noqa: E731
+            prompt_inputs[key].tolist() if prompt_inputs.get(key) is not None else ()
+        )
+        metas = build_token_meta(
+            prompt_ids_0,
+            token_ids,
+            image_grid_thw=grid("image_grid_thw"),
+            video_grid_thw=grid("video_grid_thw"),
+            video_fps=(process_kwargs or {}).get("fps") or (),
+            merge=getattr(image_proc, "merge_size", 2),
+            temporal_patch=getattr(image_proc, "temporal_patch_size", 2),
+            audio_token_counts=audio_token_counts(fam.sum(-1).tolist()) if fam is not None else (),
+        )
+        if not metas:
+            return None
+
+        summaries: List[Dict[str, Any]] = []
+        for b in range(n_rows):
+            n_valid = int(completion_mask[b].sum().item())
+            completion = prompt_completion_ids[b, prompt_length : prompt_length + n_valid].tolist()
+            pieces = tok.batch_decode(
+                [[t] for t in completion],
+                skip_special_tokens=False,
+                clean_up_tokenization_spaces=False,
+            )
+            s, e = reasoning_span(pieces)
+            has_think = e > s
+            r_pos = (
+                list(range(prompt_length + s, prompt_length + e))
+                if has_think
+                else list(range(prompt_length, prompt_length + max(1, n_valid)))
+            )
+            seq_len = int(prompt_length) + max(1, n_valid)
+            norms_b = (
+                rec.norms[sink_layer][b, :seq_len].tolist()
+                if sink_layer is not None
+                else None
+            )
+            summary = summarize_rollout_causal_attention(
+                [(rec.qk[layer][0][b], rec.qk[layer][1][b]) for layer in layers],
+                r_pos,
+                metas,
+                seq_len=seq_len,
+                token_norms=norms_b,
+                k_sink=k_sink,
+                sink_factor=sink_factor,
+                keep_frac=keep_frac,
+                max_spans=max_spans,
+            )
+            summary["has_think"] = has_think
+            summary["l_qk"] = layers
+            summaries.append(summary)
+        return summaries
+    finally:
+        rec.clear()
+        model.train(was_training)
+
+
+def format_rollout_attention_tag(summary: Optional[Dict[str, Any]]) -> str:
+    """Format a rollout's Form II attention summary as a compact, semantics-free header tag."""
+    if not summary or not isinstance(summary, dict) or "media_reliance" not in summary:
+        return ""
+
+    parts: List[str] = []
+    alpha_v = summary.get("alpha_v")
+    alpha_a = summary.get("alpha_a")
+    is_omni = alpha_v is not None and alpha_a is not None
+    if is_omni:
+        parts.append(f"modality share: visual={float(alpha_v)*100:.0f}%, audio={float(alpha_a)*100:.0f}%")
+
+    spans = summary.get("spans") or []
+    vis_rel = float(summary.get("visual_reliance", 0.0) or 0.0)
+    aud_rel = float(summary.get("audio_reliance", 0.0) or 0.0)
+    if spans:
+        by_mod: Dict[str, List[str]] = {}
+        for sp in spans:
+            mod = str(sp.get("modality") or "media")
+            mass_pct = float(sp.get("mass", 0.0) or 0.0) * 100.0
+            has_t = sp.get("start") is not None and sp.get("end") is not None
+            box = sp.get("bbox_norm")
+            has_b = isinstance(box, (list, tuple)) and len(box) == 4
+            if has_t and has_b:
+                x0, y0, x1, y1 = [float(x) for x in box]
+                txt = (
+                    f"{float(sp['start']):.1f}s-{float(sp['end']):.1f}s "
+                    f"box[{x0:.2f},{y0:.2f},{x1:.2f},{y1:.2f}] ({mass_pct:.0f}%)"
+                )
+            elif has_t:
+                txt = f"{float(sp['start']):.1f}s-{float(sp['end']):.1f}s ({mass_pct:.0f}%)"
+            elif has_b:
+                x0, y0, x1, y1 = [float(x) for x in box]
+                txt = f"box[{x0:.2f},{y0:.2f},{x1:.2f},{y1:.2f}] ({mass_pct:.0f}%)"
+            else:
+                continue
+            by_mod.setdefault(mod, []).append(txt)
+        for mod in ("video", "image", "audio"):
+            if mod in by_mod:
+                parts.append(f"attended {mod}: {', '.join(by_mod.pop(mod))}")
+        for mod, items in by_mod.items():
+            parts.append(f"attended {mod}: {', '.join(items)}")
+    else:
+        if is_omni:
+            mod_label = "media"
+        elif vis_rel > aud_rel:
+            mod_label = "visual"
+        else:
+            mod_label = "audio"
+        parts.append(f"attended {mod_label}: diffuse (no dominant span)")
+
+    if is_omni:
+        rel_label = "media reliance"
+    elif vis_rel > 0.0 and aud_rel == 0.0:
+        rel_label = "visual reliance"
+    else:
+        rel_label = "audio reliance"
+
+    rel_pct = float(summary.get("media_reliance", 0.0) or 0.0) * 100.0
+    focus = str(summary.get("focus") or "diffuse")
+    ha = float(summary.get("head_agreement", 0.0) or 0.0)
+    if spans and ha > 0.0:
+        parts.append(f"{rel_label}: {rel_pct:.0f}% ({focus} focus, head agreement {ha*100:.0f}%)")
+    else:
+        parts.append(f"{rel_label}: {rel_pct:.0f}% ({focus} focus)")
+
+    return "; ".join(parts)

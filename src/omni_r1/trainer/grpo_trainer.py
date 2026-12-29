@@ -64,7 +64,12 @@ from trl.trainer.grpo_config import GRPOConfig
 
 from omni_r1.debug_utils import wait_for_debugger_if_rank0
 from omni_r1.omni_inputs import process_prompt, unpack_media
-from omni_r1.bottleneck import decode_intuition_from_bottleneck, extract_student_bottleneck_inputs
+from omni_r1.bottleneck import (
+    SPACETIME_PID_MODES,
+    decode_intuition_from_bottleneck,
+    extract_rollout_attention_summaries,
+    extract_student_bottleneck_inputs,
+)
 from omni_r1.evidence import (
     QKRecorder, StopForward, audio_token_counts, build_token_meta, question_positions, rollout_cards,
 )
@@ -577,9 +582,15 @@ class Qwen2VLGRPOTrainer(Trainer):
             print(f"[policy-evidence] E = A_mm·A_mr (r = question + reasoning), "
                   f"layers={self.policy_evidence_layers}, norm={self.policy_evidence_norm}")
 
-        # Spacetime PID mid-layer latent readouts (Paradigm I): decoded on frozen ref_model
-        # and passed as reference-only context to the rubric judge.
+        # Spacetime PID internal signal (default Form II 'rollout_spans'; optional 'legacy_text').
         self.use_spacetime_pid = bool(getattr(script_args, "use_spacetime_pid", False))
+        self.spacetime_pid_mode = str(
+            getattr(script_args, "spacetime_pid_mode", "rollout_spans") or "rollout_spans"
+        ).strip().lower()
+        if self.spacetime_pid_mode not in SPACETIME_PID_MODES:
+            raise ValueError(
+                f"spacetime_pid_mode must be one of {SPACETIME_PID_MODES}, got {self.spacetime_pid_mode!r}"
+            )
         b_layer = int(getattr(script_args, "bottleneck_layer", -1))
         self.spacetime_pid_l_mid = None if b_layer < 0 else b_layer
         qk_str = str(getattr(script_args, "qk_layers", "") or "").strip()
@@ -589,9 +600,10 @@ class Qwen2VLGRPOTrainer(Trainer):
         self.spacetime_pid_speech_probe = bool(getattr(script_args, "speech_probe_enabled", True))
         self.spacetime_pid_max_tokens = int(getattr(script_args, "bottleneck_max_tokens", 40))
         self.spacetime_pid_audio_segments = int(getattr(script_args, "audio_segments", 3))
+        self._spacetime_qk_recorder = None
         if self.use_spacetime_pid:
             print(
-                f"[spacetime-pid] enabled: l_mid={self.spacetime_pid_l_mid}, "
+                f"[spacetime-pid] enabled: mode={self.spacetime_pid_mode}, l_mid={self.spacetime_pid_l_mid}, "
                 f"l_qk={self.spacetime_pid_l_qk}, keep_frac={self.spacetime_pid_keep_frac}, "
                 f"k_sink={self.spacetime_pid_k_sink}, audio_segments={self.spacetime_pid_audio_segments}, "
                 f"speech_probe={self.spacetime_pid_speech_probe}, max_tokens={self.spacetime_pid_max_tokens}"
@@ -1774,6 +1786,7 @@ class Qwen2VLGRPOTrainer(Trainer):
         # Generate completions
         device = self.accelerator.device
         bottleneck_state = None
+        rollout_attention_summaries = None
         want_spacetime_pid = self.use_spacetime_pid and len(inputs) == 1 and (
             len(audio_inputs) == 1 or len(image_inputs) >= 1 or len(video_inputs) == 1
         )
@@ -1815,23 +1828,68 @@ class Qwen2VLGRPOTrainer(Trainer):
                 )
 
             if want_spacetime_pid:
-                was_tr = unwrapped_model.training
-                unwrapped_model.eval()
-                try:
-                    bottleneck_state = extract_student_bottleneck_inputs(
-                        unwrapped_model,
-                        self.processing_class,
-                        prompt_inputs,
-                        str(inputs[0].get("problem", "")),
-                        l_mid=self.spacetime_pid_l_mid,
-                        l_qk=self.spacetime_pid_l_qk,
-                        keep_frac=self.spacetime_pid_keep_frac,
-                        k_sink=self.spacetime_pid_k_sink,
-                        audio_segments=self.spacetime_pid_audio_segments,
-                    )
-                finally:
-                    if was_tr:
-                        unwrapped_model.train()
+                if self.spacetime_pid_mode == "rollout_spans":
+                    try:
+                        eff_keep_frac = (
+                            0.22
+                            if abs(self.spacetime_pid_keep_frac - 0.35) < 1e-6
+                            else self.spacetime_pid_keep_frac
+                        )
+                        if self._spacetime_qk_recorder is None:
+                            from omni_r1.bottleneck import resolve_layers
+                            cfg = unwrapped_model.config
+                            n_layers = getattr(cfg, "num_hidden_layers", None) or len(
+                                unwrapped_model.model.layers
+                            )
+                            _, qk_layers = resolve_layers(
+                                n_layers, l_mid=self.spacetime_pid_l_mid, l_qk=self.spacetime_pid_l_qk
+                            )
+                            self._spacetime_qk_recorder = QKRecorder(
+                                unwrapped_model, qk_layers, all_rows=True, stop_early=True
+                            )
+                        rollout_attention_summaries = extract_rollout_attention_summaries(
+                            unwrapped_model,
+                            self.processing_class,
+                            prompt_completion_ids,
+                            torch.cat([prompt_mask, completion_mask.to(prompt_mask.dtype)], dim=1),
+                            prompt_inputs,
+                            prompt_length,
+                            completion_mask,
+                            process_kwargs=data_process_kwargs[0],
+                            l_mid=self.spacetime_pid_l_mid,
+                            l_qk=self.spacetime_pid_l_qk,
+                            keep_frac=eff_keep_frac,
+                            k_sink=self.spacetime_pid_k_sink,
+                            recorder=self._spacetime_qk_recorder,
+                            tile_fn=_tile_for_rollouts,
+                        )
+                        if rollout_attention_summaries:
+                            brief = " | ".join(
+                                f"r{b + 1}:{s.get('media_reliance', 0.0)*100:.0f}%({s.get('focus', '?')})"
+                                for b, s in enumerate(rollout_attention_summaries)
+                            )
+                            print(f"[spacetime-pid:rollout_spans] {brief}")
+                    except Exception as e:
+                        print(f"[spacetime-pid:rollout_spans] fallback to no telemetry: {type(e).__name__}: {e}")
+                        rollout_attention_summaries = None
+                else:
+                    was_tr = unwrapped_model.training
+                    unwrapped_model.eval()
+                    try:
+                        bottleneck_state = extract_student_bottleneck_inputs(
+                            unwrapped_model,
+                            self.processing_class,
+                            prompt_inputs,
+                            str(inputs[0].get("problem", "")),
+                            l_mid=self.spacetime_pid_l_mid,
+                            l_qk=self.spacetime_pid_l_qk,
+                            keep_frac=self.spacetime_pid_keep_frac,
+                            k_sink=self.spacetime_pid_k_sink,
+                            audio_segments=self.spacetime_pid_audio_segments,
+                        )
+                    finally:
+                        if was_tr:
+                            unwrapped_model.train()
 
         # Decode spacetime-pid readouts on already-loaded frozen ref_model (separate ZeRO-3 gather)
         spacetime_pid_intuition = None
@@ -1983,6 +2041,8 @@ class Qwen2VLGRPOTrainer(Trainer):
                 kw["stage2_completion"] = stage2_texts[j] if j < len(stage2_texts) else ""
                 if policy_cards is not None:
                     kw["policy_cards"] = policy_cards[j]
+                if rollout_attention_summaries is not None and j < len(rollout_attention_summaries):
+                    kw["rollout_attention_summary"] = rollout_attention_summaries[j]
                 if spacetime_pid_intuition is not None:
                     kw["spacetime_pid_intuition"] = spacetime_pid_intuition
 

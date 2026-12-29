@@ -16,17 +16,22 @@ from omni_r1 import evolving_rubric_reward as err
 from omni_r1 import rubric_reward as rr
 from omni_r1.bottleneck import (
     INTUITION_READOUT_GUIDE,
+    ROLLOUT_ATTENTION_GUIDE,
     _carrier_image_sizes,
     _compute_frame_slices,
     compute_modality_shares,
     compute_temporal_focus_mask,
     extract_intuition_log_fields,
     format_intuition_readout_block,
+    format_rollout_attention_tag,
+    has_telemetry_leakage,
     merge_kept_spans,
     resolve_layers,
     should_trigger_speech_probe,
     split_audio_windows,
+    summarize_rollout_causal_attention,
 )
+from omni_r1.evidence import TokenMeta
 
 try:
     import torch
@@ -437,6 +442,229 @@ class TestEvolvingRubricEndToEndMocked(unittest.TestCase):
             err._log_fp_cache.clear()
 
 
+class TestForm2RolloutSpans(unittest.TestCase):
+    def test_summarize_rollout_causal_attention_pure_python_sharp_vs_diffuse(self):
+        # Seq: [0:BOS, 1..12: audio (12 tokens, 0.04s each), 13..16: text, 17..18: <think>]
+        metas = [
+            TokenMeta(token_index=1 + i, modality="audio", item=0, start=i * 0.04, end=(i + 1) * 0.04)
+            for i in range(12)
+        ]
+        # Sharp rollout: <think> queries strongly attend to audio tokens 7,8,9 (pos 8,9,10)
+        # Sinks at pos 0 (BOS) and pos 1,2 (first k_sink=2 audio tokens) have huge logits but must be excluded.
+        k_sharp = [[0.0, 0.0] for _ in range(19)]
+        k_sharp[0] = [100.0, 0.0]
+        k_sharp[1] = [100.0, 0.0]
+        k_sharp[2] = [100.0, 0.0]
+        for p in (8, 9, 10):
+            k_sharp[p] = [8.0, 0.0]
+        q_sharp = [[1.0, 0.0] for _ in range(19)]
+        s_sharp = summarize_rollout_causal_attention(
+            [([q_sharp, q_sharp], [k_sharp])], [17, 18], metas, seq_len=19, k_sink=2, keep_frac=0.25, max_spans=2
+        )
+        self.assertEqual(s_sharp["mode"], "rollout_spans")
+        self.assertEqual(s_sharp["focus"], "sharp")
+        self.assertGreater(s_sharp["audio_reliance"], 0.90)
+        self.assertGreater(s_sharp["media_reliance"], 0.90)
+        self.assertIsNone(s_sharp["alpha_v"])
+        self.assertIsNone(s_sharp["alpha_a"])
+        self.assertTrue(s_sharp["spans"])
+        # Ensure sink tokens (0.00-0.08s) are NOT the dominant span
+        self.assertGreaterEqual(s_sharp["spans"][0]["start"], 0.10)
+
+        # Diffuse / text-prior rollout: <think> attends strongly to prompt/text tokens (13..16)
+        k_diff = [[0.0, 0.0] for _ in range(19)]
+        k_diff[0] = [50.0, 0.0]
+        for p in (13, 14, 15, 16):
+            k_diff[p] = [6.0, 0.0]
+        q_diff = [[1.0, 0.0] for _ in range(19)]
+        s_diff = summarize_rollout_causal_attention(
+            [([q_diff, q_diff], [k_diff])], [17, 18], metas, seq_len=19, k_sink=2, keep_frac=0.25, max_spans=2
+        )
+        self.assertLess(s_diff["audio_reliance"], 0.05)
+        self.assertGreater(s_diff["entropy"], 0.90)
+
+    def test_summarize_rollout_causal_attention_omni_and_torch_parity(self):
+        # Seq: [0:BOS, 1..4: video (2 frames x 2x1 merged), 5..10: audio, 11..12: <think>]
+        metas = [
+            TokenMeta(token_index=1 + i, modality="video", item=0, t=i // 2, h=0, w=i % 2,
+                      grid=(2, 1, 2), bbox_norm=((i % 2) * 0.5, 0.0, (i % 2 + 1) * 0.5, 1.0),
+                      start=(i // 2) * 1.0, end=(i // 2 + 1) * 1.0)
+            for i in range(4)
+        ] + [
+            TokenMeta(token_index=5 + i, modality="audio", item=0, start=i * 0.04, end=(i + 1) * 0.04)
+            for i in range(6)
+        ]
+        k = [[0.0, 0.0] for _ in range(13)]
+        k[1] = [4.0, 0.0]
+        k[2] = [4.0, 0.0]
+        k[8] = [4.0, 0.0]
+        q = [[1.0, 0.0] for _ in range(13)]
+        s_py = summarize_rollout_causal_attention([([q, q], [k])], [11, 12], metas, seq_len=13, k_sink=2)
+        self.assertIsNotNone(s_py["alpha_v"])
+        self.assertIsNotNone(s_py["alpha_a"])
+        self.assertAlmostEqual(s_py["alpha_v"] + s_py["alpha_a"], 1.0, places=3)
+        self.assertGreater(s_py["alpha_v"], s_py["alpha_a"])
+
+        if HAS_TORCH:
+            q_t = torch.tensor([q, q], dtype=torch.float32)
+            k_t = torch.tensor([k], dtype=torch.float32)
+            s_pt = summarize_rollout_causal_attention([(q_t, k_t)], [11, 12], metas, seq_len=13, k_sink=2)
+            self.assertAlmostEqual(s_py["media_reliance"], s_pt["media_reliance"], places=3)
+            self.assertAlmostEqual(s_py["alpha_v"], s_pt["alpha_v"], places=3)
+            self.assertAlmostEqual(s_py["entropy"], s_pt["entropy"], places=3)
+
+    def test_format_rollout_attention_tag_zero_semantic_words(self):
+        self.assertEqual(format_rollout_attention_tag(None), "")
+        self.assertEqual(format_rollout_attention_tag({}), "")
+
+        tag_aud = format_rollout_attention_tag({
+            "media_reliance": 0.68,
+            "visual_reliance": 0.0,
+            "audio_reliance": 0.68,
+            "alpha_v": None,
+            "alpha_a": None,
+            "focus": "sharp",
+            "head_agreement": 0.75,
+            "spans": [{"modality": "audio", "start": 2.1, "end": 3.9, "bbox_norm": None, "mass": 0.52}],
+        })
+        self.assertEqual(
+            tag_aud,
+            "attended audio: 2.1s-3.9s (52%); audio reliance: 68% (sharp focus, head agreement 75%)",
+        )
+
+        tag_omni = format_rollout_attention_tag({
+            "media_reliance": 0.54,
+            "visual_reliance": 0.33,
+            "audio_reliance": 0.21,
+            "alpha_v": 0.61,
+            "alpha_a": 0.39,
+            "focus": "moderate",
+            "head_agreement": 0.50,
+            "spans": [
+                {"modality": "video", "start": 1.0, "end": 2.0, "bbox_norm": [0.1, 0.2, 0.8, 0.9], "mass": 0.4},
+                {"modality": "audio", "start": 1.2, "end": 2.4, "bbox_norm": None, "mass": 0.3},
+            ],
+        })
+        self.assertIn("modality share: visual=61%, audio=39%", tag_omni)
+        self.assertIn("attended video: 1.0s-2.0s box[0.10,0.20,0.80,0.90] (40%)", tag_omni)
+        self.assertIn("attended audio: 1.2s-2.4s (30%)", tag_omni)
+        self.assertIn("media reliance: 54% (moderate focus, head agreement 50%)", tag_omni)
+
+        tag_diff = format_rollout_attention_tag({
+            "media_reliance": 0.11,
+            "visual_reliance": 0.0,
+            "audio_reliance": 0.11,
+            "focus": "diffuse",
+            "head_agreement": 0.0,
+            "spans": [],
+        })
+        self.assertEqual(tag_diff, "attended audio: diffuse (no dominant span); audio reliance: 11% (diffuse focus)")
+
+    def test_has_telemetry_leakage(self):
+        self.assertTrue(has_telemetry_leakage("Audio Reliance Check", "Penalize low score."))
+        self.assertTrue(has_telemetry_leakage("Focus", "Must have sharp focus on the clip."))
+        self.assertTrue(has_telemetry_leakage("Readout", "Matches z_all exactly."))
+        self.assertFalse(has_telemetry_leakage("Acoustic Grounding", "Identifies the rhythmic clicking sound before the chime."))
+
+    def test_call1_per_rollout_headers_and_leak_filter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "a.wav"
+            wav.write_bytes(b"RIFF0000WAVE")
+            rubric_jsonl = Path(tmp) / "rubrics.jsonl"
+            rubric_jsonl.write_text(json.dumps({
+                "id": "p2",
+                "audio_path": str(wav),
+                "modality": "audio",
+                "rubric": {
+                    "rubrics": [
+                        {"category": f"C{i}", "criterion": f"Crit {i}", "weight": 0.2}
+                        for i in range(1, 6)
+                    ]
+                },
+            }) + "\n")
+            captured = []
+            payload = {
+                "new_rubrics": [
+                    {"id": "N1", "title": "Audio Reliance High", "description": "Requires audio reliance > 30%", "polarity": "positive"},
+                    {"id": "N2", "title": "Temporal Order", "description": "Correctly notes bell rings after bark.", "polarity": "positive"},
+                ],
+                "judgments": {
+                    "S1": ["Yes"] * 8,
+                    "S2": ["Yes"] * 8,
+                    "S3": ["Yes"] * 8,
+                    "S4": ["Yes"] * 8,
+                    "S5": ["Yes"] * 8,
+                    "N1": ["Yes", "No"] * 4,
+                    "N2": ["Yes", "Yes", "No", "No", "Yes", "Yes", "No", "No"],
+                },
+            }
+
+            def _create(**kwargs):
+                msgs = kwargs["messages"]
+                captured.append(msgs)
+                if "Required Output (strict JSON" in msgs[1]["content"][-1]["text"]:
+                    text = json.dumps(payload)
+                else:
+                    text = json.dumps({"weights": [1.0]})
+                msg = types.SimpleNamespace(content=text)
+                return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg, finish_reason="stop")])
+
+            fake_client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=_create)))
+            comps = [[{"role": "assistant", "content": f"<think>T{i}</think><answer>A</answer>"}] for i in range(8)]
+            summaries = [
+                {
+                    "mode": "rollout_spans",
+                    "media_reliance": 0.70 - i * 0.07,
+                    "visual_reliance": 0.0,
+                    "audio_reliance": 0.70 - i * 0.07,
+                    "focus": "sharp" if i < 4 else "diffuse",
+                    "head_agreement": 0.8 if i < 4 else 0.0,
+                    "spans": [{"modality": "audio", "start": 0.5 + i * 0.1, "end": 1.2 + i * 0.1, "bbox_norm": None, "mass": 0.5}] if i < 4 else [],
+                }
+                for i in range(8)
+            ]
+            kwargs_list = [{
+                "problem_id": "p2",
+                "problem": "What order?",
+                "audio_path": str(wav),
+                "answer": "A",
+                "rollout_attention_summary": summaries[i],
+            } for i in range(8)]
+
+            rr._rubric_path_loaded = None
+            rr._score_cache.clear()
+            err._log_fp_cache.clear()
+            with mock.patch.object(err, "_get_client", return_value=fake_client), \
+                 mock.patch.object(rr, "_get_client", return_value=fake_client):
+                rewards = err.evolving_rubric_reward(
+                    completions=comps,
+                    kwargs_list=kwargs_list,
+                    reward_weight=1.0,
+                    rubric_path=str(rubric_jsonl),
+                    rubric_judge_model="Qwen3-Omni-30B-A3B-Thinking",
+                    evolving_topk=3,
+                    evolving_max_new=2,
+                    evolving_system_prompt_path=str(REPO_ROOT / "data" / "evolving_rubric_system_prompt.md"),
+                    output_dir=tmp,
+                )
+            self.assertEqual(len(rewards), 8)
+            call1_txt = captured[0][1]["content"][-1]["text"]
+            call2_txt = captured[1][1]["content"][-1]["text"]
+            self.assertIn(ROLLOUT_ATTENTION_GUIDE, call1_txt)
+            self.assertIn("attended audio: 0.5s-1.2s (50%)", call1_txt)
+            self.assertIn("audio reliance: 21% (diffuse focus)", call1_txt)
+            self.assertNotIn("audio reliance", call2_txt.lower())
+
+            rec = json.loads((Path(tmp) / "evolving_rubrics.jsonl").read_text().strip().splitlines()[-1])
+            self.assertNotIn("N1", rec["kept_ids"])
+            self.assertEqual(rec["kept_ids"], ["N2"])
+            self.assertEqual(rec["n_telemetry_leak_dropped"], 1)
+            self.assertEqual(len(rec["rollout_attention"]), 8)
+            for fp in err._log_fp_cache.values():
+                fp.close()
+            err._log_fp_cache.clear()
+
+
 class TestWiringAndLaunchScript(unittest.TestCase):
     def test_grpo_and_trainer_wire_spacetime_pid(self):
         grpo_src = (REPO_ROOT / "src" / "omni_r1" / "grpo.py").read_text()
@@ -492,11 +720,16 @@ class TestWiringAndLaunchScript(unittest.TestCase):
             env = {**os.environ, **env_extra}
             proc = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=True)
             self.assertIn("--use_spacetime_pid true", proc.stdout)
+            self.assertIn("--spacetime_pid_mode rollout_spans", proc.stdout)
             self.assertIn("--audio_segments 3", proc.stdout)
             self.assertIn("--stage1_acc_weight 0.9", proc.stdout)
             self.assertIn("--stage1_format_weight 0.1", proc.stdout)
             self.assertIn("--rubric_weight 0.5", proc.stdout)
             self.assertIn("--overthinking_weight 0.15", proc.stdout)
+
+        env_legacy = {**os.environ, "DRY_RUN": "1", "GEMINI_API_KEY": "dummy", "SPACETIME_PID_MODE": "legacy_text"}
+        proc_legacy = subprocess.run(["bash", str(script)], env=env_legacy, capture_output=True, text=True, check=True)
+        self.assertIn("--spacetime_pid_mode legacy_text", proc_legacy.stdout)
 
 
 if __name__ == "__main__":

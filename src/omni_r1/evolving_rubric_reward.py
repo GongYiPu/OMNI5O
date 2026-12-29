@@ -32,8 +32,11 @@ from typing import Any, Dict, List, Optional, Tuple
 from omni_r1 import rubric_reward as _rr
 from omni_r1.bottleneck import (
     INTUITION_READOUT_GUIDE,
+    ROLLOUT_ATTENTION_GUIDE,
     extract_intuition_log_fields,
     format_intuition_readout_block,
+    format_rollout_attention_tag,
+    has_telemetry_leakage,
 )
 from omni_r1.rubric_reward import (
     JUDGE_WORDS,
@@ -168,6 +171,7 @@ def _build_call1_messages(
     gt_letter: str = "",
     kind: str = "audio",
     intuition: Optional[Dict[str, Any]] = None,
+    rollout_summaries: Optional[List[Optional[Dict[str, Any]]]] = None,
 ) -> List[Dict[str, Any]]:
     static_lines = []
     for i, c in enumerate(static_rubrics, 1):
@@ -175,6 +179,10 @@ def _build_call1_messages(
             f"S{i} ({c.get('category','')}): {c.get('criterion','')}"
         )
     static_block = "\n".join(static_lines) if static_lines else "(none)"
+
+    has_rollout_attn = bool(rollout_summaries) and any(
+        bool(format_rollout_attention_tag(s)) for s in rollout_summaries
+    )
 
     gt_norm = (gt_letter or "").strip().upper()
     think_limit = _think_char_limit()
@@ -192,7 +200,13 @@ def _build_call1_messages(
         else:
             tag = "(GT unavailable)"
         correctness_summary.append(f"T{i}: {tag}")
-        response_lines.append(f"--- T{i}  [final answer: {ans or '?'} → {tag}] ---\n{think}")
+        attn_tag = (
+            format_rollout_attention_tag(rollout_summaries[i - 1])
+            if (has_rollout_attn and rollout_summaries and (i - 1) < len(rollout_summaries))
+            else ""
+        )
+        header_extra = f" | {attn_tag}" if attn_tag else ""
+        response_lines.append(f"--- T{i}  [final answer: {ans or '?'} → {tag}{header_extra}] ---\n{think}")
     responses_block = "\n\n".join(response_lines)
     correctness_block = "\n".join(correctness_summary)
 
@@ -203,12 +217,26 @@ def _build_call1_messages(
         f"{readout_block}\n\n"
         if readout_block else ""
     )
-    readout_guardrail = (
-        "Do NOT create rubrics that mention, quote, or test the student's internal readouts "
-        "(z_all, z_focus, z_v, z_a, z_speech, audio_timeline); every rubric must evaluate "
-        "the reasoning against the original media and question.\n"
-        if readout_block else ""
+    rollout_attn_section = (
+        f"## Per-Rollout Student Internal Attention Telemetry (Diagnostic Context — NOT Grading Criteria)\n"
+        f"{ROLLOUT_ATTENTION_GUIDE}\n\n"
+        if has_rollout_attn else ""
     )
+    guardrail_parts = []
+    if readout_block:
+        guardrail_parts.append(
+            "Do NOT create rubrics that mention, quote, or test the student's internal readouts "
+            "(z_all, z_focus, z_v, z_a, z_speech, audio_timeline); every rubric must evaluate "
+            "the reasoning against the original media and question."
+        )
+    if has_rollout_attn:
+        guardrail_parts.append(
+            "Do NOT create rubrics that mention, quote, or test internal attention telemetry fields "
+            "(attended audio/video/image, audio/visual/media reliance, sharp/moderate/diffuse focus, "
+            "head agreement, modality share); every rubric must evaluate perceptual grounding and "
+            "reasoning quality against the original media and question."
+        )
+    readout_guardrail = ("\n".join(guardrail_parts) + "\n") if guardrail_parts else ""
 
     schema_instructions = (
         f"\n\n## Required Output (strict JSON, no code fences)\n"
@@ -248,6 +276,7 @@ def _build_call1_messages(
         f"## Question\n{question}\n\n"
         f"{gt_section}"
         f"{intuition_section}"
+        f"{rollout_attn_section}"
         f"## Existing (static) rubrics\n{static_block}\n\n"
         f"## Candidate Responses ({len(completions_8)} rollouts of the same prompt)\n"
         f"{responses_block}\n\n"
@@ -515,6 +544,7 @@ def _evolve_one_prompt(
     gt_letter: str = "",
     kind: str = "audio",
     intuition: Optional[Dict[str, Any]] = None,
+    rollout_summaries: Optional[List[Optional[Dict[str, Any]]]] = None,
 ) -> Optional[List[float]]:
     """Returns 8 floats in [0,1] or None on failure."""
     if not Path(media_path).exists():
@@ -543,6 +573,7 @@ def _evolve_one_prompt(
         gt_letter=gt_letter,
         kind=kind,
         intuition=intuition,
+        rollout_summaries=rollout_summaries,
     )
     n_static = len(static_rubrics)
     n_rollouts = len(completions_8)
@@ -557,6 +588,15 @@ def _evolve_one_prompt(
 
     new_rubrics = parsed["new_rubrics"]
     normalised = _polarity_normalise(parsed["judgments"], new_rubrics, n_static)
+
+    n_leaked_dropped = 0
+    if intuition or (rollout_summaries and any(rollout_summaries)):
+        for r in new_rubrics:
+            rid = r.get("id")
+            if has_telemetry_leakage(r.get("title", ""), r.get("description", "")):
+                if rid in normalised:
+                    normalised.pop(rid, None)
+                    n_leaked_dropped += 1
 
     kept_ids, kept_judgments = _filter_topk(normalised, topk)
     if not kept_ids:
@@ -611,6 +651,10 @@ def _evolve_one_prompt(
     pid_fields = extract_intuition_log_fields(intuition)
     if pid_fields:
         log_entry["spacetime_pid"] = pid_fields
+    if rollout_summaries and any(rollout_summaries):
+        log_entry["rollout_attention"] = rollout_summaries
+    if n_leaked_dropped > 0:
+        log_entry["n_telemetry_leak_dropped"] = n_leaked_dropped
     _log_evolve(output_dir, log_entry)
     return scores
 
@@ -703,7 +747,7 @@ def evolving_rubric_reward(
         groups.setdefault(str(sid), []).append(i)
 
     fallback_indices: List[int] = []
-    # (sid, indices, question, media_path, kind, system_prompt, static_rubrics, completions_8, gt_letter, intuition)
+    # (sid, indices, question, media_path, kind, system_prompt, static_rubrics, completions_8, gt_letter, intuition, rollout_summaries)
     tasks = []
     for sid, idxs in groups.items():
         if len(idxs) != 8:
@@ -727,8 +771,10 @@ def evolving_rubric_reward(
                 gt_letter = m.group(1)
         completions_8 = [completions[i][0]["content"] for i in idxs]
         intuition = kw0.get("spacetime_pid_intuition")
+        rollout_summaries_raw = [kwargs_list[i].get("rollout_attention_summary") for i in idxs]
+        rollout_summaries = rollout_summaries_raw if any(rollout_summaries_raw) else None
         tasks.append((sid, idxs, question, media_path, kind, sys_prompt,
-                      rec["rubrics"], completions_8, gt_letter, intuition))
+                      rec["rubrics"], completions_8, gt_letter, intuition, rollout_summaries))
 
     # Run per-prompt evolving in parallel
     if tasks:
@@ -740,9 +786,9 @@ def evolving_rubric_reward(
                     rubric_judge_model, eff_reasoning,
                     evolving_topk, evolving_max_new,
                     evolving_uniform_weights, sp,
-                    output_dir, step, gt, kind, intuition,
+                    output_dir, step, gt, kind, intuition, rollout_summaries,
                 ): (sid, idxs)
-                for (sid, idxs, q, mp, kind, sp, static, comps, gt, intuition) in tasks
+                for (sid, idxs, q, mp, kind, sp, static, comps, gt, intuition, rollout_summaries) in tasks
             }
             for fut in as_completed(fut_to_task):
                 sid, idxs = fut_to_task[fut]

@@ -68,7 +68,8 @@ if [ -z "$DRY" ]; then
   mkdir -p "$TRAIN_PATH"
 fi
 
-# spacetime-pid (Paradigm I) readout settings
+# spacetime-pid settings (default Form II: 'rollout_spans'; optional ablation: 'legacy_text')
+SPACETIME_PID_MODE="${SPACETIME_PID_MODE:-rollout_spans}"
 BOTTLENECK_LAYER="${BOTTLENECK_LAYER:--1}"
 QK_LAYERS="${QK_LAYERS:-}"
 FOCUS_KEEP_FRAC="${FOCUS_KEEP_FRAC:-0.35}"
@@ -130,6 +131,7 @@ CMD=(
     --overthinking_weight "${OVERTHINK_WEIGHT:-0.15}"
     --overthinking_lmax "${OVERTHINK_LMAX:-256}"
     --use_spacetime_pid true
+    --spacetime_pid_mode "$SPACETIME_PID_MODE"
     --bottleneck_layer "$BOTTLENECK_LAYER"
     --qk_layers "$QK_LAYERS"
     --focus_keep_frac "$FOCUS_KEEP_FRAC"
