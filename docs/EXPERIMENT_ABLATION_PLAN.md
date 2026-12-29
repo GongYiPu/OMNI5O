@@ -1,9 +1,11 @@
 # `spacetime-pid-based-on-AudioRubric` 对比与消融实验设计方案
 
 > **适用分支**：`spacetime-pid-based-on-AudioRubric`（`https://github.com/GongYiPu/OMNI5O`）  
-> **当前默认形态（Form II，`--spacetime_pid_mode rollout_spans`）**：基于 `Lab696` 失败归因（7B 弱层语义文本 `z_*` 在 43% 的样本上触发 `used_ids == []` 零梯度坍缩并诱导 30B Judge 反判 GT），分支默认已切换为 **rollout 级、零语义词的因果 `<think> → media` 注意力遥测**（仅包含注意力聚焦时段/区域占比、去 sink 后的媒体依赖度%、聚焦锐度、头一致性及 Omni 模态占比），挂在每条候选 `T1..T8` 的 header 上，仅需一次早停 `no_grad` 前向（零 `ref_model.generate()` 开销），并内置 `has_telemetry_leakage` 硬过滤。原 Paradigm I 文本读出保留为 `--spacetime_pid_mode legacy_text` 仅作对照消融。  
-> **前置验证门控**：正式全量训练前，先用 [verify_form2_transferable.py](file:///Users/gongyipu/Desktop/OMNI5O/scripts/verify_form2_transferable.py) 在真实 Student（`Qwen2.5-Omni-7B` `G=8`）与真实 Judge 上完成 `A0_baseline` vs `A2_form2` vs `A3_shuffled` 4-gate 对齐检验。  
-> **表述约束**：Omni 模式下的 `(alpha_v, alpha_a)` 及旧版 `legacy_text` `(z_v, z_a, z_all)` 均表述为受 **PID 启发（PID-inspired）**，**不是**严格的四项数值 PID 分解。
+> **当前默认形态（`--spacetime_pid_mode cpmi`）**：基于文献调研（**M3ID** CVPR 2024、**MIRAGE CTI** EMNLP 2024、**VPPO / PAPO**、**Gaming the Judge / Hybrid White-Box + Black-Box Monitors**）以及 Server 66 实测对比（`rollout_spans` 出现 94% `diffuse`、$1/\text{len}$ 长度偏置及 `0.976` span 同质化，TAM-ECI 仍为 `0.951`），分支默认已切换为极简单一公式的 **Token 级无媒体 Conditional PMI 归因**：
+> $$\text{PMI}_M(y_{i,t}) = \log P_\theta(y_{i,t} \mid x, M, y_{<t}) - \log P_\theta(y_{i,t} \mid x_{\setminus M}, y_{<t})$$
+> 复用主训练前向 `per_token_logps`，仅增加 **1 次短文本 `no_grad` 前向**（跳过音视频编码器，8 条 rollout 合计 `~284 ms`），输出长度无关的 `cue_pmi`（top-5 实词正 PMI 均值 + 组内排名）、`media-grounded cues` 与 `prior-only drift`，挂在每条候选 `T1..T8` 的 header 上，并内置 `has_telemetry_leakage` 硬过滤。原 `rollout_spans`（Form II）与 `legacy_text`（Paradigm I 7B `L_mid` 文本读出）均保留为对照消融开关。  
+> **前置验证门控**：正式全量训练前，先用 [verify_form2_transferable.py](file:///Users/gongyipu/Desktop/OMNI5O/scripts/verify_form2_transferable.py)（默认 `--spacetime_pid_mode cpmi`）在真实 Student（`Qwen2.5-Omni-7B` `G=8`）与真实 Judge 上完成 `A0_baseline` vs `A2_form2` vs `A3_shuffled` 4-gate 对齐检验（Gate 3 使用独立的 mel-floor 静音反事实 top-5 `<think>` token 增益作为非循环 oracle）。  
+> **表述约束**：`legacy_text` 模式下的 `(z_v, z_a, z_all)` 及 `(alpha_v, alpha_a)` 均表述为受 **PID 启发（PID-inspired）**，**不是**严格的四项数值 PID 分解。
 
 ---
 

@@ -923,12 +923,24 @@ def extract_intuition_log_fields(intuition: Optional[Dict[str, Any]]) -> Dict[st
 
 
 # =============================================================================
-# Form II (default): Rollout-level semantics-free causal attention telemetry
+# Form III (default): Token-level Conditional PMI Attribution (`cpmi`)
+# + Form II (`rollout_spans`) & Paradigm I (`legacy_text`) ablations
 # =============================================================================
 
-SPACETIME_PID_MODES = ("rollout_spans", "legacy_text")
+SPACETIME_PID_MODES = ("cpmi", "rollout_spans", "legacy_text")
 
 ROLLOUT_ATTENTION_TAG_FORBIDDEN_TERMS = (
+    # Form III (C-PMI) telemetry terms
+    "perceptual pmi",
+    "token pmi",
+    "cue pmi",
+    " pmi",
+    "(pmi",
+    " nats",
+    "media-grounded cues",
+    "prior-only drift",
+    "rank #",
+    # Form II (rollout_spans) telemetry terms
     "attended audio",
     "attended video",
     "attended image",
@@ -954,6 +966,27 @@ _LEGACY_READOUT_FORBIDDEN_TERMS = (
     "visual_timeline",
 )
 
+ROLLOUT_CPMI_GUIDE = (
+    "[How to Use Per-Rollout Perceptual PMI Attribution (M3ID / MIRAGE-CTI Style)]:\n"
+    "Each candidate header T1..T8 reports token-level Conditional Pointwise Mutual Information measured "
+    "directly from the student's own probability shift with versus without the raw media:\n"
+    "  PMI(y_t) = log P_student(y_t | prompt, media, y_<t) - log P_student(y_t | prompt_no_media, y_<t)\n"
+    "- perceptual PMI: +X.XX nats (rank #R/G): average positive PMI across the top-5 content words inside "
+    "T_i's <think> trace (length-neutral), ranked within this rollout group.\n"
+    "- media-grounded cues: content words whose probability jumped sharply when the real media was present "
+    "(word(+nats)), indicating words triggered by perceiving the media rather than text priors.\n"
+    "- prior-only drift: content words whose probability was HIGHER WITHOUT the media (word(-nats)), "
+    "indicating words driven mainly by question/option language priors or unsupported assumptions.\n"
+    "How to apply this when generating rubrics and judging T1..T8:\n"
+    "1. CRITICAL — positive PMI means the word was *triggered by media*, NOT that it was perceived *accurately*: "
+    "a misheard sound still produces positive PMI. ALWAYS verify every claimed cue against the attached original media.\n"
+    "2. Distinguish lucky guessing from grounded perception (especially when all T1..T8 get the same final answer): "
+    "scrutinize rollouts with low perceptual PMI or prior-only drift words that still guess the right option.\n"
+    "3. Treat PMI attribution strictly as diagnostic context, NOT a standalone pass/fail rule, and NEVER mention "
+    "internal telemetry terms (perceptual PMI, PMI, nats, media-grounded cues, prior-only drift, rank #) in any "
+    "rubric title or description."
+)
+
 ROLLOUT_ATTENTION_GUIDE = (
     "[How to Use Per-Rollout Student Attention Telemetry]:\n"
     "Each candidate header T1..T8 includes semantics-free telemetry measured directly from that specific "
@@ -976,6 +1009,42 @@ ROLLOUT_ATTENTION_GUIDE = (
     "inside any rubric title or description."
 )
 
+# Closed-class function words and prompt-template boilerplate ignored by C-PMI cue extraction.
+_CPMI_BOILERPLATE_WORDS = frozenset({
+    "the", "and", "for", "that", "this", "with", "from", "have", "has", "had",
+    "was", "were", "are", "not", "but", "what", "which", "who", "whom", "when",
+    "where", "why", "how", "all", "any", "both", "each", "few", "more", "most",
+    "other", "some", "such", "only", "own", "same", "than", "too", "very", "can",
+    "will", "just", "should", "now", "could", "would", "may", "might", "must",
+    "into", "onto", "upon", "about", "above", "below", "over", "under", "again",
+    "further", "then", "once", "here", "there", "also", "been", "being", "does",
+    "did", "doing", "because", "while", "during", "before", "after", "between",
+    "through", "against", "within", "without", "among", "around", "along",
+    "across", "behind", "beyond", "near", "still", "even", "much", "many",
+    "like", "well", "back", "its", "his", "her", "their", "our", "your", "they",
+    "them", "she", "him", "you", "one", "two", "three", "first", "second",
+    "third", "next", "last", "seems", "seem", "seemed", "looks", "look",
+    "likely", "probably", "possibly", "maybe", "perhaps", "actually", "clearly",
+    "definitely", "simply", "really", "rather", "quite", "especially", "whether",
+    "therefore", "however", "overall", "thus", "hence", "based", "given",
+    "according", "following", "compared", "compare", "matches", "match",
+    "indicates", "indicate", "indicated", "suggests", "suggest", "suggested",
+    "sounds", "sound", "audio", "clip", "video", "image", "picture", "question",
+    "answer", "option", "options", "choice", "choices", "correct", "best",
+    "think", "thinking", "reasoning", "response", "description", "hear", "heard",
+    "hearing", "listen", "listening", "see", "seen", "seeing", "watch", "watching",
+    "makes", "make", "made", "making", "occur", "occurs", "occurring", "happens",
+    "happen", "happening", "present", "type", "kind", "part", "time", "times",
+    "moment", "period", "background", "foreground", "let", "lets", "need", "yes",
+    "no", "none", "either", "neither", "another", "something", "anything",
+    "nothing", "everything", "someone", "anyone", "there's", "that's", "it's",
+    "don't", "doesn't", "didn't", "can't", "won't", "isn't", "aren't", "wasn't",
+})
+
+_CPMI_XML_WORDS = frozenset({"think", "answer", "description"})
+_WORD_EDGE_RE = re.compile(r"^[^A-Za-z]+|[^A-Za-z]+$")
+_HAS_ALPHA_RE = re.compile(r"[A-Za-z]")
+
 
 def has_telemetry_leakage(title: str, description: str) -> bool:
     """Return True if a Judge-authored rubric leaks internal telemetry or readout names."""
@@ -997,8 +1066,15 @@ _ROLLOUT_REPEAT_VISUAL_KEYS = (
 )
 
 
-def _default_tile_for_rollouts(prompt_inputs: Dict[str, Any], n_rows: int) -> Dict[str, Any]:
-    """Tile prompt_inputs to batch size n_rows for standalone unpatched forwards."""
+def _default_tile_for_rollouts(
+    prompt_inputs: Dict[str, Any], n_rows: int, tile_audio: bool = False
+) -> Dict[str, Any]:
+    """Tile prompt_inputs to batch size n_rows.
+
+    By default tiles visual keys ONLY, matching patched `modeling_qwen2_5_omni.py`
+    (which asserts `feature_attention_mask.shape[0] == 1` and repeats audio features
+    internally). Pass `tile_audio=True` only for unpatched standalone forwards.
+    """
     out = dict(prompt_inputs)
     if n_rows <= 1:
         return out
@@ -1010,11 +1086,358 @@ def _default_tile_for_rollouts(prompt_inputs: Dict[str, Any], n_rows: int) -> Di
         v = out.get(key)
         if v is not None:
             out[key] = v.repeat(n_rows, *([1] * (v.dim() - 1))) if isinstance(v, torch.Tensor) else list(v) * n_rows
-    for key in ("input_features", "feature_attention_mask"):
-        v = out.get(key)
-        if isinstance(v, torch.Tensor) and v.dim() >= 1 and v.size(0) == 1:
-            out[key] = v.repeat(n_rows, *([1] * (v.dim() - 1)))
+    if tile_audio:
+        for key in ("input_features", "feature_attention_mask"):
+            v = out.get(key)
+            if isinstance(v, torch.Tensor) and v.dim() >= 1 and v.size(0) == 1:
+                out[key] = v.repeat(n_rows, *([1] * (v.dim() - 1)))
     return out
+
+
+def _collect_media_token_ids(model_config, tokenizer) -> List[int]:
+    """Collect media placeholder and BOS/EOS delimiter token IDs from config + tokenizer."""
+    ids: set[int] = set()
+    for attr in (
+        "audio_token_index",
+        "image_token_index",
+        "video_token_index",
+        "audio_bos_token_id",
+        "audio_eos_token_id",
+        "vision_bos_token_id",
+        "vision_eos_token_id",
+        "image_bos_token_id",
+        "image_eos_token_id",
+        "video_bos_token_id",
+        "video_eos_token_id",
+    ):
+        val = getattr(model_config, attr, None)
+        if isinstance(val, int) and val >= 0:
+            ids.add(val)
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    conv = getattr(tokenizer, "convert_tokens_to_ids", None)
+    if callable(conv):
+        for tok_str in (
+            "<|audio_bos|>",
+            "<|audio_eos|>",
+            "<|AUDIO|>",
+            "<|vision_bos|>",
+            "<|vision_eos|>",
+            "<|IMAGE|>",
+            "<|VIDEO|>",
+            "<|image_pad|>",
+            "<|video_pad|>",
+        ):
+            tid = conv(tok_str)
+            if isinstance(tid, int) and tid >= 0 and tid != unk_id:
+                ids.add(tid)
+    return sorted(ids)
+
+
+def build_nomedia_sequence(
+    prompt_completion_ids,
+    prompt_length: int,
+    model_config,
+    tokenizer,
+    attention_mask=None,
+):
+    """Drop all media tokens (and BOS/EOS markers) from the prompt prefix.
+
+    Returns `(nomedia_ids, nomedia_prompt_length, nomedia_attention_mask)` so the
+    counterfactual text-only forward skips audio/vision encoders completely.
+    """
+    import torch
+
+    p_len = int(prompt_length)
+    media_ids = _collect_media_token_ids(model_config, tokenizer)
+    prompt_0 = prompt_completion_ids[0, :p_len]
+    if media_ids:
+        m_t = torch.as_tensor(media_ids, dtype=prompt_0.dtype, device=prompt_0.device)
+        keep_mask = ~torch.isin(prompt_0, m_t)
+        if int(keep_mask.sum().item()) == 0:
+            keep_mask[-1] = True
+    else:
+        keep_mask = torch.ones_like(prompt_0, dtype=torch.bool)
+
+    nomedia_prompt = prompt_completion_ids[:, :p_len][:, keep_mask]
+    nomedia_ids = torch.cat([nomedia_prompt, prompt_completion_ids[:, p_len:]], dim=1)
+    nomedia_prompt_len = int(nomedia_prompt.size(1))
+
+    nomedia_attn = None
+    if attention_mask is not None:
+        p_mask = attention_mask[:, :p_len][:, keep_mask]
+        c_mask = attention_mask[:, p_len:]
+        nomedia_attn = torch.cat([p_mask, c_mask], dim=1)
+    return nomedia_ids, nomedia_prompt_len, nomedia_attn
+
+
+def _compute_completion_logps_lean(
+    model,
+    seq_ids,
+    prompt_length: int,
+    attention_mask=None,
+    **forward_kwargs,
+):
+    """Compute `[G, T_comp]` per-token log-probs row-by-row without full-vocab softmax OOM."""
+    import torch
+
+    fwd_kw = dict(forward_kwargs)
+    if attention_mask is not None:
+        fwd_kw["attention_mask"] = attention_mask
+    fwd_kw.setdefault("use_cache", False)
+
+    logits = model(input_ids=seq_ids, **fwd_kw).logits
+    p_len = int(prompt_length)
+    shift_logits = logits[:, p_len - 1 : -1, :]
+    shift_labels = seq_ids[:, p_len:]
+
+    rows = []
+    for logits_row, label_row in zip(shift_logits, shift_labels):
+        lse = torch.logsumexp(logits_row.float(), dim=1)
+        gathered = logits_row.gather(1, label_row.unsqueeze(1)).squeeze(1).float()
+        rows.append(gathered - lse)
+    return torch.stack(rows, dim=0)
+
+
+def summarize_rollout_token_pmi(
+    completion_token_ids: Sequence[int],
+    clean_logps: Sequence[float],
+    nomedia_logps: Sequence[float],
+    tokenizer,
+    n_valid: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Summarize token-level Conditional PMI (`log P(y|x,M) - log P(y|x\\M)`) for one rollout.
+
+    Merges subword pieces into content words inside `<think>...</think>`, drops XML tags,
+    digits, short fragments, and closed-class boilerplate, then computes:
+      - `cue_pmi`: mean `pos_pmi` across top-5 content words (length-neutral)
+      - `mean_pmi`: mean PMI across all content-word occurrences
+      - `grounded_cues`: up to 4 content words with `pos_pmi >= 1.0` and `mean_pmi > 0.0`
+      - `prior_drift_cues`: up to 3 content words with `neg_pmi <= -0.8` and `pos_pmi < 0.5`
+    """
+    n_total = min(len(completion_token_ids), len(clean_logps), len(nomedia_logps))
+    n_val = n_total if n_valid is None else max(0, min(n_total, int(n_valid)))
+    if n_val == 0:
+        return {
+            "mode": "cpmi",
+            "n_think_tokens": 0,
+            "n_content_words": 0,
+            "has_think": False,
+            "cue_pmi": 0.0,
+            "mean_pmi": 0.0,
+            "grounded_cues": [],
+            "prior_drift_cues": [],
+        }
+
+    ids = [int(t) for t in list(completion_token_ids)[:n_val]]
+    deltas = [float(clean_logps[i]) - float(nomedia_logps[i]) for i in range(n_val)]
+    pieces = tokenizer.batch_decode(
+        [[t] for t in ids],
+        skip_special_tokens=False,
+        clean_up_tokenization_spaces=False,
+    )
+
+    s, e = reasoning_span(pieces)
+    has_think = e > s
+    span_start, span_end = (s, e) if has_think else (0, n_val)
+
+    # Merge subword pieces into whole words inside the reasoning span, skipping <...> tags.
+    raw_words: List[Tuple[str, float]] = []
+    cur_text = ""
+    cur_pmi = 0.0
+    in_xml = False
+
+    def _flush() -> None:
+        nonlocal cur_text, cur_pmi
+        if not cur_text:
+            return
+        cleaned = _WORD_EDGE_RE.sub("", cur_text)
+        if cleaned and _HAS_ALPHA_RE.search(cleaned):
+            low = cleaned.lower()
+            if (
+                len(low) >= 3
+                and low not in _CPMI_XML_WORDS
+                and low not in _CPMI_BOILERPLATE_WORDS
+                and not any(ch.isdigit() for ch in low)
+            ):
+                raw_words.append((low, cur_pmi))
+        cur_text = ""
+        cur_pmi = 0.0
+
+    for idx in range(span_start, span_end):
+        piece = str(pieces[idx])
+        delta = deltas[idx]
+        if not piece:
+            continue
+        if "<" in piece and ">" in piece:
+            _flush()
+            continue
+        if "<" in piece:
+            _flush()
+            in_xml = True
+            continue
+        if in_xml:
+            if ">" in piece:
+                in_xml = False
+            continue
+        # Special SentencePiece / BPE leading-space markers or ASCII whitespace start a new word.
+        starts_space = piece[0] in (" ", "\t", "\n", "\r", "\u0120", "\u2581")
+        stripped = piece.lstrip(" \t\n\r\u0120\u2581")
+        if not stripped:
+            _flush()
+            continue
+        is_alpha_or_apos = stripped[0].isalpha() or stripped[0] in ("'", "-")
+        if starts_space or not is_alpha_or_apos:
+            _flush()
+        if not _HAS_ALPHA_RE.search(stripped):
+            _flush()
+            continue
+        # Handle inline punctuation splitting a single token piece (e.g. "bark,")
+        cur_text += stripped
+        cur_pmi += delta
+        if stripped[-1] in (".,;:!?()[]{}\"/\\"):
+            _flush()
+    _flush()
+
+    by_word: Dict[str, List[float]] = {}
+    for w, val in raw_words:
+        by_word.setdefault(w, []).append(val)
+
+    all_occ = [v for vals in by_word.values() for v in vals]
+    word_stats: List[Dict[str, Any]] = []
+    for w, vals in by_word.items():
+        pos_v = max(vals)
+        neg_v = min(vals)
+        mean_v = sum(vals) / len(vals)
+        word_stats.append({
+            "word": w,
+            "pos_pmi": pos_v,
+            "neg_pmi": neg_v,
+            "mean_pmi": mean_v,
+        })
+
+    top5_vals = sorted((ws["pos_pmi"] for ws in word_stats), reverse=True)[:5]
+    cue_pmi = round(sum(top5_vals) / len(top5_vals), 4) if top5_vals else 0.0
+    mean_pmi = round(sum(all_occ) / len(all_occ), 4) if all_occ else 0.0
+
+    grounded_cues = [
+        {"word": ws["word"], "pmi": round(ws["pos_pmi"], 2)}
+        for ws in sorted(word_stats, key=lambda x: -x["pos_pmi"])
+        if ws["pos_pmi"] >= 1.0 and ws["mean_pmi"] > 0.0
+    ][:4]
+    prior_drift_cues = [
+        {"word": ws["word"], "pmi": round(ws["neg_pmi"], 2)}
+        for ws in sorted(word_stats, key=lambda x: x["neg_pmi"])
+        if ws["neg_pmi"] <= -0.8 and ws["pos_pmi"] < 0.5
+    ][:3]
+
+    return {
+        "mode": "cpmi",
+        "n_think_tokens": int(span_end - span_start),
+        "n_content_words": len(word_stats),
+        "has_think": bool(has_think),
+        "cue_pmi": cue_pmi,
+        "mean_pmi": mean_pmi,
+        "grounded_cues": grounded_cues,
+        "prior_drift_cues": prior_drift_cues,
+    }
+
+
+def assign_group_pmi_ranks(summaries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Assign 1-indexed descending `rank` and `group_size` within a rollout group by `cue_pmi`."""
+    g = len(summaries)
+    if g == 0:
+        return summaries
+    order = sorted(range(g), key=lambda i: -float(summaries[i].get("cue_pmi", 0.0)))
+    for rank_idx, row_idx in enumerate(order, start=1):
+        summaries[row_idx]["rank"] = rank_idx
+        summaries[row_idx]["group_size"] = g
+    return summaries
+
+
+def extract_rollout_cpmi_summaries(
+    model,
+    processor,
+    prompt_completion_ids,
+    prompt_length: int,
+    completion_mask,
+    clean_per_token_logps=None,
+    get_per_token_logps_fn: Optional[Callable] = None,
+    prompt_inputs: Optional[Dict[str, Any]] = None,
+    tile_fn: Optional[Callable[[Dict[str, Any], int], Dict[str, Any]]] = None,
+    attention_mask=None,
+) -> Optional[List[Dict[str, Any]]]:
+    """Extract token-level C-PMI summaries for all G rollouts in ONE text-only `no_grad` forward.
+
+    Reuses `clean_per_token_logps` (`[G, T_comp]`) computed during the training forward when
+    provided, so only a single short no-media forward (skipping audio/vision encoders) is added.
+    """
+    import torch
+
+    tok = getattr(processor, "tokenizer", processor)
+    cfg = model.config
+    n_rows = int(prompt_completion_ids.size(0))
+    p_len = int(prompt_length)
+    prompt_ids_0 = prompt_completion_ids[0, :p_len].tolist()
+    media_ids = set(_collect_media_token_ids(cfg, tok))
+    if not media_ids or not any(int(t) in media_ids for t in prompt_ids_0):
+        return None
+
+    was_training = model.training
+    try:
+        model.eval()
+        with torch.no_grad():
+            if clean_per_token_logps is None:
+                if prompt_inputs is None:
+                    raise ValueError("prompt_inputs required when clean_per_token_logps is None")
+                tiler = tile_fn if tile_fn is not None else _default_tile_for_rollouts
+                tiled = tiler(prompt_inputs, n_rows)
+                fwd_kw = {
+                    k: v for k, v in tiled.items()
+                    if k not in ("input_ids", "attention_mask", "second_per_grid_ts")
+                }
+                if get_per_token_logps_fn is not None:
+                    full_clean = get_per_token_logps_fn(
+                        model, prompt_completion_ids.detach(), **fwd_kw
+                    )
+                    clean_lp = full_clean[:, p_len - 1 :]
+                else:
+                    clean_lp = _compute_completion_logps_lean(
+                        model, prompt_completion_ids.detach(), p_len,
+                        attention_mask=attention_mask, **fwd_kw,
+                    )
+            else:
+                clean_lp = clean_per_token_logps.detach()
+
+            nomedia_ids, nomedia_p_len, nomedia_attn = build_nomedia_sequence(
+                prompt_completion_ids.detach(), p_len, cfg, tok, attention_mask=attention_mask
+            )
+            if get_per_token_logps_fn is not None:
+                nm_kw = {"attention_mask": nomedia_attn} if nomedia_attn is not None else {}
+                full_nm = get_per_token_logps_fn(model, nomedia_ids, **nm_kw)
+                nomedia_lp = full_nm[:, nomedia_p_len - 1 :]
+            else:
+                nomedia_lp = _compute_completion_logps_lean(
+                    model, nomedia_ids, nomedia_p_len, attention_mask=nomedia_attn
+                )
+
+        clean_cpu = clean_lp.float().cpu().tolist()
+        nomedia_cpu = nomedia_lp.float().cpu().tolist()
+        comp_ids_cpu = prompt_completion_ids[:, p_len:].cpu().tolist()
+        n_valids = completion_mask.sum(dim=1).cpu().tolist()
+
+        summaries = [
+            summarize_rollout_token_pmi(
+                comp_ids_cpu[b],
+                clean_cpu[b],
+                nomedia_cpu[b],
+                tok,
+                n_valid=int(n_valids[b]),
+            )
+            for b in range(n_rows)
+        ]
+        return assign_group_pmi_ranks(summaries)
+    finally:
+        model.train(was_training)
 
 
 def summarize_rollout_causal_attention(
@@ -1400,8 +1823,26 @@ def extract_rollout_attention_summaries(
 
 
 def format_rollout_attention_tag(summary: Optional[Dict[str, Any]]) -> str:
-    """Format a rollout's Form II attention summary as a compact, semantics-free header tag."""
-    if not summary or not isinstance(summary, dict) or "media_reliance" not in summary:
+    """Format a rollout's Form III (C-PMI) or Form II (`rollout_spans`) summary tag."""
+    if not summary or not isinstance(summary, dict):
+        return ""
+
+    if summary.get("mode") == "cpmi" or ("cue_pmi" in summary and "media_reliance" not in summary):
+        cue_pmi = float(summary.get("cue_pmi", 0.0) or 0.0)
+        rank = summary.get("rank")
+        gsz = summary.get("group_size")
+        rank_str = f" (rank #{int(rank)}/{int(gsz)})" if (rank and gsz) else ""
+        grounded = summary.get("grounded_cues") or []
+        drift = summary.get("prior_drift_cues") or []
+        g_str = ", ".join(f"{c['word']}({float(c['pmi']):+.1f})" for c in grounded) or "none"
+        d_str = ", ".join(f"{c['word']}({float(c['pmi']):+.1f})" for c in drift) or "none"
+        return (
+            f"perceptual PMI: {cue_pmi:+.2f} nats{rank_str}; "
+            f"media-grounded cues: {g_str}; "
+            f"prior-only drift: {d_str}"
+        )
+
+    if "media_reliance" not in summary:
         return ""
 
     parts: List[str] = []

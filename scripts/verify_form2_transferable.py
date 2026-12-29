@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Training-transferable verification gate for Form II (`rollout_spans`).
+"""Training-transferable verification gate for spacetime-pid (`cpmi` default / `rollout_spans`).
 
-Runs the EXACT production generation, causal attention extraction, and
+Runs the EXACT production generation, Student internal-signal extraction, and
 `evolving_rubric_reward._evolve_one_prompt` pipeline (Call 1 -> polarity flip ->
 leak filter -> std > 0 Top-K -> Call 2 weights) on real Student rollouts
 (`Qwen2.5-Omni-7B`, G=8, temperature=1.0, top_p=0.95) and the real training
@@ -9,8 +9,8 @@ Judge endpoint (e.g., local vLLM `Qwen3-Omni-30B-A3B` or Gemini API).
 
 Compares on identical (media, question, GT, static rubrics, T1..T8):
   - A0_baseline  : no internal Student telemetry (standard AudioRubrics)
-  - A2_form2     : Form II per-rollout semantics-free causal spans + reliance
-  - A3_shuffled  : derangement-shuffled Form II tags across T1..T8
+  - A2_form2     : active Student signal (`cpmi` default or `rollout_spans`)
+  - A3_shuffled  : derangement-shuffled telemetry tags across T1..T8
   - A1_legacy_text (optional, --include_legacy_text): old L_mid decoded text
 
 Usage:
@@ -20,13 +20,17 @@ Usage:
     --model_path /path/to/Qwen2.5-Omni-7B \
     --dataset_json /path/to/avqa/train_with_rubrics.json \
     --rubric_path /path/to/rubrics_avqa_train.jsonl \
+    --spacetime_pid_mode cpmi \
     --num_samples 24 --target_all_correct 12 \
-    --out_dir train_logs/verify_form2
+    --out_dir train_logs/verify_cpmi
 """
 from __future__ import annotations
 
 import argparse
 import copy
+import gc
+import importlib.util
+import inspect
 import json
 import math
 import os
@@ -35,7 +39,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
@@ -90,28 +94,82 @@ def _derange(items: Sequence[Any], rng: random.Random) -> List[Any]:
         rng.shuffle(idx)
         if all(idx[i] != i for i in range(n)):
             return [items[i] for i in idx]
-    # Deterministic cyclic shift fallback
     return list(items[1:]) + list(items[:1])
 
 
-def _mean_completion_logps(model, prompt_completion_ids, prompt_length: int, completion_mask, forward_kwargs: dict) -> List[float]:
-    """Compute mean log P(completion_t | prompt, completion_<t) per rollout."""
+def _load_student_thinker(model_path: str):
+    """Load Qwen2.5-Omni Thinker properly from either full or thinker-only checkpoints."""
     import torch
-    import torch.nn.functional as F
 
-    with torch.no_grad():
-        logits = model(
-            input_ids=prompt_completion_ids,
-            use_cache=False,
-            **forward_kwargs,
-        ).logits  # [G, L, V]
-        shift_logits = logits[:, prompt_length - 1 : -1, :].float()
-        shift_labels = prompt_completion_ids[:, prompt_length:]
-        log_probs = F.log_softmax(shift_logits, dim=-1)
-        tok_lp = torch.gather(log_probs, dim=-1, index=shift_labels.unsqueeze(-1)).squeeze(-1)
-        mask = completion_mask.float()
-        denom = mask.sum(dim=-1).clamp_min(1.0)
-        return ((tok_lp * mask).sum(dim=-1) / denom).detach().cpu().tolist()
+    attn_impl = "flash_attention_2" if importlib.util.find_spec("flash_attn") else "sdpa"
+    cfg_path = Path(model_path) / "config.json"
+    is_full_omni = False
+    if cfg_path.exists():
+        cfg_data = json.loads(cfg_path.read_text())
+        is_full_omni = "thinker_config" in cfg_data
+
+    if is_full_omni and os.environ.get("USE_THINKER") != "1":
+        from transformers import Qwen2_5OmniModel
+
+        print(
+            f"[verify] Full Omni checkpoint detected -> loading Qwen2_5OmniModel on CPU "
+            f"(attn={attn_impl}) and extracting .thinker ...",
+            flush=True,
+        )
+        full_model = Qwen2_5OmniModel.from_pretrained(
+            model_path,
+            torch_dtype=torch.bfloat16,
+            attn_implementation=attn_impl,
+            low_cpu_mem_usage=True,
+        )
+        model = full_model.thinker
+        del full_model
+        gc.collect()
+        model = model.to("cuda:0").eval()
+        torch.cuda.empty_cache()
+        return model
+
+    from transformers.models.qwen2_5_omni import Qwen2_5OmniThinkerForConditionalGeneration
+
+    print(
+        f"[verify] Loading Qwen2_5OmniThinkerForConditionalGeneration (attn={attn_impl}) ...",
+        flush=True,
+    )
+    model = Qwen2_5OmniThinkerForConditionalGeneration.from_pretrained(
+        model_path,
+        torch_dtype=torch.bfloat16,
+        attn_implementation=attn_impl,
+        device_map="auto",
+    )
+    model.eval()
+    return model
+
+
+def _top5_reasoning_gain(
+    clean_lp_row: Sequence[float],
+    muted_lp_row: Sequence[float],
+    comp_id_row: Sequence[int],
+    n_valid: int,
+    tokenizer,
+    reasoning_span_fn,
+) -> float:
+    """Length-neutral non-circular oracle: mean top-5 token log-prob gain inside `<think>`."""
+    n_val = max(0, min(int(n_valid), len(clean_lp_row), len(muted_lp_row), len(comp_id_row)))
+    if n_val == 0:
+        return 0.0
+    ids = [int(t) for t in comp_id_row[:n_val]]
+    pieces = tokenizer.batch_decode(
+        [[t] for t in ids],
+        skip_special_tokens=False,
+        clean_up_tokenization_spaces=False,
+    )
+    s, e = reasoning_span_fn(pieces)
+    span_s, span_e = (s, e) if e > s else (0, n_val)
+    gains = [float(clean_lp_row[i]) - float(muted_lp_row[i]) for i in range(span_s, span_e)]
+    if not gains:
+        return 0.0
+    top5 = sorted(gains, reverse=True)[:5]
+    return sum(top5) / len(top5)
 
 
 def _summarize_arm(arm_records: List[Dict[str, Any]], all_correct_flags: List[bool]) -> Dict[str, Any]:
@@ -152,7 +210,7 @@ def _summarize_arm(arm_records: List[Dict[str, Any]], all_correct_flags: List[bo
             ac_stds.append(s_std)
         if rec.get("has_raw_leak"):
             leak_hits += 1
-        c = rec.get("corr_delta_logp")
+        c = rec.get("corr_oracle_muted_gain")
         if c is not None:
             corrs_all.append(float(c))
             if is_ac:
@@ -166,26 +224,29 @@ def _summarize_arm(arm_records: List[Dict[str, Any]], all_correct_flags: List[bo
         "mean_kept_ids": round(sum(kept_counts) / max(1, len(kept_counts)), 4),
         "mean_score_std": round(sum(score_stds) / max(1, len(score_stds)), 4),
         "telemetry_leak_rate": round(leak_hits / n_valid, 4),
-        "mean_within_group_corr_delta_logp": (
+        "mean_within_group_corr_oracle_muted_gain": (
             round(sum(corrs_all) / len(corrs_all), 4) if corrs_all else None
         ),
         "n_corr_defined": len(corrs_all),
         "all_correct_n": sum(1 for x in all_correct_flags if x),
         "all_correct_mean_score_std": round(sum(ac_stds) / max(1, len(ac_stds)), 4) if ac_stds else None,
-        "all_correct_mean_corr_delta_logp": (
+        "all_correct_mean_corr_oracle_muted_gain": (
             round(sum(ac_corrs) / len(ac_corrs), 4) if ac_corrs else None
         ),
     }
 
 
 def _parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Real-training-aligned verification gate for Form II (rollout_spans)")
+    p = argparse.ArgumentParser(
+        description="Real-training-aligned verification gate for spacetime-pid ('cpmi' default or 'rollout_spans')"
+    )
     p.add_argument("--model_path", required=True, help="Path to Student Qwen2.5-Omni-7B model")
     p.add_argument("--dataset_json", required=True, help="Path to AVQA-style training JSON")
     p.add_argument("--rubric_path", default="seed", help="'seed' or path to rubrics_avqa_train.jsonl")
     p.add_argument("--system_prompt_path", default=str(REPO_ROOT / "data" / "evolving_rubric_system_prompt.md"))
-    p.add_argument("--judge_model", default=os.environ.get("RUBRIC_JUDGE_MODEL", "Qwen3-Omni-30B-A3B-Thinking"))
+    p.add_argument("--judge_model", default=os.environ.get("RUBRIC_JUDGE_MODEL", "Qwen3-Omni-30B-A3B-Instruct"))
     p.add_argument("--judge_reasoning", default=os.environ.get("RUBRIC_JUDGE_REASONING") or None)
+    p.add_argument("--spacetime_pid_mode", default="cpmi", choices=("cpmi", "rollout_spans"))
     p.add_argument("--num_samples", type=int, default=24)
     p.add_argument("--target_all_correct", type=int, default=12)
     p.add_argument("--max_scan", type=int, default=80)
@@ -198,7 +259,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--include_legacy_text", action="store_true", help="Also run A1_legacy_text ablation arm")
     p.add_argument("--uniform_weights", action="store_true", help="Skip Call 2 weights (for fast debugging only)")
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--out_dir", default="train_logs/verify_form2")
+    p.add_argument("--out_dir", default="train_logs/verify_cpmi")
     return p.parse_args()
 
 
@@ -211,18 +272,20 @@ def main() -> int:
     import torch
     from qwen_omni_utils import process_mm_info
     from transformers import AutoProcessor, GenerationConfig
-    from transformers.models.qwen2_5_omni import Qwen2_5OmniThinkerForConditionalGeneration
     from trl.data_utils import maybe_apply_chat_template
 
     from omni_r1 import evolving_rubric_reward as err
     from omni_r1 import rubric_reward as rr
     from omni_r1.bottleneck import (
+        _compute_completion_logps_lean,
         _default_tile_for_rollouts,
         decode_intuition_from_bottleneck,
         extract_rollout_attention_summaries,
+        extract_rollout_cpmi_summaries,
         extract_student_bottleneck_inputs,
         format_rollout_attention_tag,
     )
+    from omni_r1.evidence import reasoning_span
     from omni_r1.load_datasets.avqa import MultiModalQADataset
     from omni_r1.omni_inputs import process_prompt, unpack_media
 
@@ -237,20 +300,26 @@ def main() -> int:
     indices = list(range(len(dataset)))
     rng.shuffle(indices)
 
-    print(f"[verify_form2] Loading Student model from {args.model_path} ...", flush=True)
+    print(f"[verify] mode={args.spacetime_pid_mode} | Loading Student model from {args.model_path} ...", flush=True)
     processor = AutoProcessor.from_pretrained(args.model_path)
     processor.do_resize = False
     if hasattr(processor, "image_processor"):
         processor.image_processor.do_resize = False
     tok = processor.tokenizer
-    model = Qwen2_5OmniThinkerForConditionalGeneration.from_pretrained(
-        args.model_path,
-        torch_dtype=torch.bfloat16,
-        attn_implementation="sdpa",
-        device_map="auto",
-    )
-    model.eval()
+    model = _load_student_thinker(args.model_path)
     device = next(model.parameters()).device
+
+    # Detect patched modeling_qwen2_5_omni.py (asserts bs_audio == 1 and repeats audio internally).
+    try:
+        is_patched = "assert bs_audio == 1" in inspect.getsource(model.forward)
+    except Exception:
+        is_patched = False
+    tile_audio = not is_patched
+    print(f"[verify] modeling_qwen2_5_omni patched={is_patched} -> tile_audio={tile_audio}", flush=True)
+
+    def _tile_fn(p_in: Dict[str, Any], n_rows: int) -> Dict[str, Any]:
+        return _default_tile_for_rollouts(p_in, n_rows, tile_audio=tile_audio)
+
     gen_cfg = GenerationConfig(
         max_new_tokens=args.max_completion_length,
         do_sample=True,
@@ -268,7 +337,7 @@ def main() -> int:
         d.mkdir(parents=True, exist_ok=True)
     arm_records: Dict[str, List[Dict[str, Any]]] = {a: [] for a in arms}
     all_correct_flags: List[bool] = []
-    form2_extract_ms: List[float] = []
+    extract_ms_list: List[float] = []
     legacy_extract_ms: List[float] = []
 
     n_ac = 0
@@ -309,8 +378,13 @@ def main() -> int:
             add_special_tokens=False,
         )
         prompt_inputs["use_audio_in_video"] = av
+        # Cast floating-point tensors (e.g. float32 input_features) to bf16 to match audio_tower.conv1.
         prompt_inputs = {
-            k: (v.to(device) if torch.is_tensor(v) else v)
+            k: (
+                v.to(device=device, dtype=torch.bfloat16)
+                if torch.is_tensor(v) and v.is_floating_point()
+                else (v.to(device) if torch.is_tensor(v) else v)
+            )
             for k, v in prompt_inputs.items()
         }
 
@@ -335,25 +409,52 @@ def main() -> int:
         if (not is_ac) and n_mixed >= target_mixed and (args.max_scan - scanned) > (target_ac - n_ac):
             continue
 
-        # Form II extraction + timing
-        full_mask = torch.cat([prompt_inputs["attention_mask"].repeat(args.num_generations, 1), comp_mask.to(prompt_inputs["attention_mask"].dtype)], dim=1)
-        t0 = time.perf_counter()
-        summaries = extract_rollout_attention_summaries(
-            model,
-            processor,
-            seq,
-            full_mask,
-            prompt_inputs,
-            prompt_len,
-            comp_mask,
-            process_kwargs=proc_kw,
-            keep_frac=args.focus_keep_frac,
-            k_sink=args.k_sink,
+        full_mask = torch.cat(
+            [prompt_inputs["attention_mask"].repeat(args.num_generations, 1), comp_mask.to(prompt_inputs["attention_mask"].dtype)],
+            dim=1,
         )
-        form2_ms = (time.perf_counter() - t0) * 1000.0
+        tiled = _tile_fn(prompt_inputs, args.num_generations)
+        fwd_kw = {
+            k: v for k, v in tiled.items()
+            if k not in ("input_ids", "attention_mask", "second_per_grid_ts")
+        }
+
+        # Clean per-token log-probs (row-wise logsumexp, <50 MB VRAM; reused by both cpmi and oracle).
+        with torch.no_grad():
+            lp_clean = _compute_completion_logps_lean(
+                model, seq, prompt_len, attention_mask=full_mask, **fwd_kw
+            )
+
+        # Active signal extraction + production-aligned timing
+        t0 = time.perf_counter()
+        if args.spacetime_pid_mode == "cpmi":
+            summaries = extract_rollout_cpmi_summaries(
+                model,
+                processor,
+                seq,
+                prompt_len,
+                comp_mask,
+                clean_per_token_logps=lp_clean,
+                attention_mask=full_mask,
+            )
+        else:
+            summaries = extract_rollout_attention_summaries(
+                model,
+                processor,
+                seq,
+                full_mask,
+                prompt_inputs,
+                prompt_len,
+                comp_mask,
+                process_kwargs=proc_kw,
+                keep_frac=args.focus_keep_frac,
+                k_sink=args.k_sink,
+                tile_fn=_tile_fn,
+            )
+        extract_ms = (time.perf_counter() - t0) * 1000.0
         if not summaries:
             continue
-        form2_extract_ms.append(form2_ms)
+        extract_ms_list.append(extract_ms)
         shuffled_summaries = _derange(summaries, rng)
 
         # Optional legacy text readout timing
@@ -371,16 +472,27 @@ def main() -> int:
             )
             legacy_extract_ms.append((time.perf_counter() - t1) * 1000.0)
 
-        # Objective Judge-free acoustic grounding: delta log P(y_i | audio) - log P(y_i | muted)
-        tiled = _default_tile_for_rollouts(prompt_inputs, args.num_generations)
-        fwd_kw = {k: v for k, v in tiled.items() if k not in ("input_ids", "attention_mask", "second_per_grid_ts")}
-        delta_logp: Optional[List[float]] = None
+        # Independent non-circular Gate 3 oracle: mel-floor muted counterfactual top-5 <think> token gain.
+        oracle_muted_gain: Optional[List[float]] = None
         if "input_features" in fwd_kw and torch.is_tensor(fwd_kw["input_features"]):
-            lp_audio = _mean_completion_logps(model, seq, prompt_len, comp_mask, fwd_kw)
+            feats = fwd_kw["input_features"]
+            mel_floor = feats.amin(dim=-1, keepdim=True).expand_as(feats)
             fwd_muted = dict(fwd_kw)
-            fwd_muted["input_features"] = torch.zeros_like(fwd_kw["input_features"])
-            lp_muted = _mean_completion_logps(model, seq, prompt_len, comp_mask, fwd_muted)
-            delta_logp = [a - m for a, m in zip(lp_audio, lp_muted)]
+            fwd_muted["input_features"] = mel_floor
+            with torch.no_grad():
+                lp_muted = _compute_completion_logps_lean(
+                    model, seq, prompt_len, attention_mask=full_mask, **fwd_muted
+                )
+            lp_clean_cpu = lp_clean.float().cpu().tolist()
+            lp_muted_cpu = lp_muted.float().cpu().tolist()
+            comp_ids_cpu = comp_ids.cpu().tolist()
+            n_valids = comp_mask.sum(dim=1).cpu().tolist()
+            oracle_muted_gain = [
+                _top5_reasoning_gain(
+                    lp_clean_cpu[b], lp_muted_cpu[b], comp_ids_cpu[b], int(n_valids[b]), tok, reasoning_span
+                )
+                for b in range(len(completions))
+            ]
 
         sys_prompt = err._system_prompt_for(args.system_prompt_path, kind) or sys_prompt_default
         step_idx = n_ac + n_mixed + 1
@@ -391,8 +503,9 @@ def main() -> int:
             n_mixed += 1
 
         print(
-            f"[verify_form2] #{step_idx}/{args.num_samples} id={sid} correct={n_correct}/{len(completions)} "
-            f"form2_ms={form2_ms:.0f}ms tags={[format_rollout_attention_tag(s)[:40] for s in summaries[:2]]}",
+            f"[verify:{args.spacetime_pid_mode}] #{step_idx}/{args.num_samples} id={sid} "
+            f"correct={n_correct}/{len(completions)} extract_ms={extract_ms:.0f}ms "
+            f"tag0={format_rollout_attention_tag(summaries[0])[:110]!r}",
             flush=True,
         )
 
@@ -431,23 +544,23 @@ def main() -> int:
             after_lines = jsonl_path.read_text().splitlines() if jsonl_path.exists() else []
             rec_out: Dict[str, Any] = json.loads(after_lines[-1]) if len(after_lines) > before_lines else {"fallback": "no_log"}
             rec_out["has_raw_leak"] = int(rec_out.get("n_telemetry_leak_dropped", 0)) > 0
-            if delta_logp is not None and rec_out.get("scores"):
-                rec_out["corr_delta_logp"] = _pearson(rec_out["scores"], delta_logp)
+            if oracle_muted_gain is not None and rec_out.get("scores"):
+                rec_out["corr_oracle_muted_gain"] = _pearson(rec_out["scores"], oracle_muted_gain)
             else:
-                rec_out["corr_delta_logp"] = None
-            rec_out["delta_logp"] = [round(x, 5) for x in delta_logp] if delta_logp else None
+                rec_out["corr_oracle_muted_gain"] = None
+            rec_out["oracle_muted_gain"] = [round(x, 5) for x in oracle_muted_gain] if oracle_muted_gain else None
             arm_records[arm].append(rec_out)
 
-    # Flush log file handles
     for fp in err._log_fp_cache.values():
         fp.close()
     err._log_fp_cache.clear()
 
+    mean_extract_ms = round(sum(extract_ms_list) / max(1, len(extract_ms_list)), 2)
     summary: Dict[str, Any] = {
         "config": vars(args),
         "n_groups_evaluated": len(all_correct_flags),
         "n_all_correct": sum(1 for x in all_correct_flags if x),
-        "mean_form2_extract_ms": round(sum(form2_extract_ms) / max(1, len(form2_extract_ms)), 2),
+        "mean_extract_ms": mean_extract_ms,
         "mean_legacy_extract_ms": round(sum(legacy_extract_ms) / max(1, len(legacy_extract_ms)), 2) if legacy_extract_ms else None,
         "arms": {a: _summarize_arm(arm_records[a], all_correct_flags) for a in arms},
     }
@@ -455,22 +568,22 @@ def main() -> int:
     a0 = summary["arms"]["A0_baseline"]
     a2 = summary["arms"]["A2_form2"]
     a3 = summary["arms"]["A3_shuffled"]
-    c0 = a0.get("mean_within_group_corr_delta_logp")
-    c2 = a2.get("mean_within_group_corr_delta_logp")
-    c3 = a3.get("mean_within_group_corr_delta_logp")
+    c0 = a0.get("mean_within_group_corr_oracle_muted_gain")
+    c2 = a2.get("mean_within_group_corr_oracle_muted_gain")
+    c3 = a3.get("mean_within_group_corr_oracle_muted_gain")
     gates = {
         "gate1_anti_collapse": a2.get("zero_disc_rate", 1.0) <= a0.get("zero_disc_rate", 0.0) + 0.05,
         "gate2_zero_raw_leak": a2.get("telemetry_leak_rate", 1.0) == 0.0,
         "gate3_grounding_beats_base_and_shuffled": (
             c0 is not None and c2 is not None and c3 is not None and c2 > c0 and c2 > c3
         ),
-        "gate4_latency_under_500ms": summary["mean_form2_extract_ms"] < 500.0,
+        "gate4_latency_under_500ms": mean_extract_ms < 500.0,
     }
     summary["gates"] = gates
     summary["OVERALL_PASS"] = all(gates.values())
 
     (out_dir / "verify_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
-    print("\n=== FORM II TRANSFERABLE VERIFICATION SUMMARY ===", flush=True)
+    print(f"\n=== SPACETIME-PID ({args.spacetime_pid_mode}) TRANSFERABLE VERIFICATION SUMMARY ===", flush=True)
     print(json.dumps(summary, indent=2, ensure_ascii=False), flush=True)
     return 0 if summary["OVERALL_PASS"] else 2
 

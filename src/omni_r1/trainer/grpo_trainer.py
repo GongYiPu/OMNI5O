@@ -68,6 +68,7 @@ from omni_r1.bottleneck import (
     SPACETIME_PID_MODES,
     decode_intuition_from_bottleneck,
     extract_rollout_attention_summaries,
+    extract_rollout_cpmi_summaries,
     extract_student_bottleneck_inputs,
 )
 from omni_r1.evidence import (
@@ -582,10 +583,10 @@ class Qwen2VLGRPOTrainer(Trainer):
             print(f"[policy-evidence] E = A_mm·A_mr (r = question + reasoning), "
                   f"layers={self.policy_evidence_layers}, norm={self.policy_evidence_norm}")
 
-        # Spacetime PID internal signal (default Form II 'rollout_spans'; optional 'legacy_text').
+        # Spacetime PID internal signal (default 'cpmi'; ablations: 'rollout_spans', 'legacy_text').
         self.use_spacetime_pid = bool(getattr(script_args, "use_spacetime_pid", False))
         self.spacetime_pid_mode = str(
-            getattr(script_args, "spacetime_pid_mode", "rollout_spans") or "rollout_spans"
+            getattr(script_args, "spacetime_pid_mode", "cpmi") or "cpmi"
         ).strip().lower()
         if self.spacetime_pid_mode not in SPACETIME_PID_MODES:
             raise ValueError(
@@ -1828,7 +1829,10 @@ class Qwen2VLGRPOTrainer(Trainer):
                 )
 
             if want_spacetime_pid:
-                if self.spacetime_pid_mode == "rollout_spans":
+                if self.spacetime_pid_mode == "cpmi":
+                    # Computed after the main training forward so clean per_token_logps are reused.
+                    pass
+                elif self.spacetime_pid_mode == "rollout_spans":
                     try:
                         eff_keep_frac = (
                             0.22
@@ -1956,6 +1960,31 @@ class Qwen2VLGRPOTrainer(Trainer):
         except Exception as e:
             print(f"Error computing per_token_logps: {e}. Setting output to zero.")
             raise e
+
+        if want_spacetime_pid and self.spacetime_pid_mode == "cpmi":
+            try:
+                full_mask_cpmi = torch.cat(
+                    [prompt_mask, completion_mask.to(prompt_mask.dtype)], dim=1
+                )
+                rollout_attention_summaries = extract_rollout_cpmi_summaries(
+                    model,
+                    self.processing_class,
+                    prompt_completion_ids,
+                    prompt_length,
+                    completion_mask,
+                    clean_per_token_logps=per_token_logps.detach(),
+                    get_per_token_logps_fn=self._get_per_token_logps,
+                    attention_mask=full_mask_cpmi,
+                )
+                if rollout_attention_summaries:
+                    brief = " | ".join(
+                        f"r{b + 1}:{s.get('cue_pmi', 0.0):+.2f}(#{s.get('rank', '?')})"
+                        for b, s in enumerate(rollout_attention_summaries)
+                    )
+                    print(f"[spacetime-pid:cpmi] {brief}")
+            except Exception as e:
+                print(f"[spacetime-pid:cpmi] fallback to no telemetry: {type(e).__name__}: {e}")
+                rollout_attention_summaries = None
 
         with torch.no_grad():
             try:
@@ -2214,6 +2243,18 @@ class Qwen2VLGRPOTrainer(Trainer):
             self._metrics.setdefault("omnibus/pool_size", []).append(len(self.omnibus.pool))
 
         # Log the metrics
+        if rollout_attention_summaries and any(
+            isinstance(s, dict) and s.get("mode") == "cpmi" for s in rollout_attention_summaries
+        ):
+            cpmi_vals = [
+                float(s.get("cue_pmi", 0.0))
+                for s in rollout_attention_summaries
+                if isinstance(s, dict) and s.get("mode") == "cpmi"
+            ]
+            if cpmi_vals:
+                self._metrics["spacetime_pid/cue_pmi_mean"].append(
+                    sum(cpmi_vals) / len(cpmi_vals)
+                )
         if spacetime_pid_intuition is not None:
             self._metrics["spacetime_pid/speech_triggered"].append(
                 1.0 if spacetime_pid_intuition.get("speech_triggered") else 0.0

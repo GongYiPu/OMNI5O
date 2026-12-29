@@ -68,8 +68,8 @@ if [ -z "$DRY" ]; then
   mkdir -p "$TRAIN_PATH"
 fi
 
-# spacetime-pid settings (default Form II: 'rollout_spans'; optional ablation: 'legacy_text')
-SPACETIME_PID_MODE="${SPACETIME_PID_MODE:-rollout_spans}"
+# spacetime-pid settings (default: 'cpmi'; ablations: 'rollout_spans', 'legacy_text')
+SPACETIME_PID_MODE="${SPACETIME_PID_MODE:-cpmi}"
 BOTTLENECK_LAYER="${BOTTLENECK_LAYER:--1}"
 QK_LAYERS="${QK_LAYERS:-}"
 FOCUS_KEEP_FRAC="${FOCUS_KEEP_FRAC:-0.35}"

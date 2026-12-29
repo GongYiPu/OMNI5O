@@ -330,11 +330,12 @@ class GRPOScriptArguments:
                           "to the rubric judge (mode controlled by --spacetime_pid_mode)."},
     )
     spacetime_pid_mode: Optional[str] = field(
-        default="rollout_spans",
+        default="cpmi",
         metadata={"help": "Spacetime-PID internal signal form when --use_spacetime_pid is true: "
-                          "'rollout_spans' (Form II default: per-rollout semantics-free causal "
-                          "<think>->media attended spans + reliance in one early-stopped no-grad forward) "
-                          "or 'legacy_text' (prompt-level L_mid ref_model decoded captions)."},
+                          "'cpmi' (default: token-level no-media Conditional PMI attribution per rollout, "
+                          "reusing clean training log-probs + 1 short text-only no_grad forward), "
+                          "'rollout_spans' (causal <think>->media attention spans + reliance ablation), "
+                          "or 'legacy_text' (prompt-level L_mid ref_model decoded captions ablation)."},
     )
     bottleneck_layer: Optional[int] = field(
         default=-1,

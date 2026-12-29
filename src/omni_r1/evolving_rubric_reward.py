@@ -33,6 +33,7 @@ from omni_r1 import rubric_reward as _rr
 from omni_r1.bottleneck import (
     INTUITION_READOUT_GUIDE,
     ROLLOUT_ATTENTION_GUIDE,
+    ROLLOUT_CPMI_GUIDE,
     extract_intuition_log_fields,
     format_intuition_readout_block,
     format_rollout_attention_tag,
@@ -183,6 +184,9 @@ def _build_call1_messages(
     has_rollout_attn = bool(rollout_summaries) and any(
         bool(format_rollout_attention_tag(s)) for s in rollout_summaries
     )
+    has_cpmi = has_rollout_attn and any(
+        isinstance(s, dict) and s.get("mode") == "cpmi" for s in (rollout_summaries or [])
+    )
 
     gt_norm = (gt_letter or "").strip().upper()
     think_limit = _think_char_limit()
@@ -217,11 +221,18 @@ def _build_call1_messages(
         f"{readout_block}\n\n"
         if readout_block else ""
     )
-    rollout_attn_section = (
-        f"## Per-Rollout Student Internal Attention Telemetry (Diagnostic Context — NOT Grading Criteria)\n"
-        f"{ROLLOUT_ATTENTION_GUIDE}\n\n"
-        if has_rollout_attn else ""
-    )
+    if has_cpmi:
+        rollout_attn_section = (
+            f"## Per-Rollout Student Perceptual PMI Attribution (Diagnostic Context — NOT Grading Criteria)\n"
+            f"{ROLLOUT_CPMI_GUIDE}\n\n"
+        )
+    elif has_rollout_attn:
+        rollout_attn_section = (
+            f"## Per-Rollout Student Internal Attention Telemetry (Diagnostic Context — NOT Grading Criteria)\n"
+            f"{ROLLOUT_ATTENTION_GUIDE}\n\n"
+        )
+    else:
+        rollout_attn_section = ""
     guardrail_parts = []
     if readout_block:
         guardrail_parts.append(
@@ -229,7 +240,14 @@ def _build_call1_messages(
             "(z_all, z_focus, z_v, z_a, z_speech, audio_timeline); every rubric must evaluate "
             "the reasoning against the original media and question."
         )
-    if has_rollout_attn:
+    if has_cpmi:
+        guardrail_parts.append(
+            "Do NOT create rubrics that mention, quote, or test internal PMI attribution fields "
+            "(perceptual PMI, PMI, nats, media-grounded cues, prior-only drift, rank #); "
+            "every rubric must evaluate perceptual grounding and reasoning quality against the "
+            "original media and question."
+        )
+    elif has_rollout_attn:
         guardrail_parts.append(
             "Do NOT create rubrics that mention, quote, or test internal attention telemetry fields "
             "(attended audio/video/image, audio/visual/media reliance, sharp/moderate/diffuse focus, "

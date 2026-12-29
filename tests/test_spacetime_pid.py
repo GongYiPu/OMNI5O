@@ -17,8 +17,10 @@ from omni_r1 import rubric_reward as rr
 from omni_r1.bottleneck import (
     INTUITION_READOUT_GUIDE,
     ROLLOUT_ATTENTION_GUIDE,
+    ROLLOUT_CPMI_GUIDE,
     _carrier_image_sizes,
     _compute_frame_slices,
+    assign_group_pmi_ranks,
     compute_modality_shares,
     compute_temporal_focus_mask,
     extract_intuition_log_fields,
@@ -30,6 +32,7 @@ from omni_r1.bottleneck import (
     should_trigger_speech_probe,
     split_audio_windows,
     summarize_rollout_causal_attention,
+    summarize_rollout_token_pmi,
 )
 from omni_r1.evidence import TokenMeta
 
@@ -665,12 +668,172 @@ class TestForm2RolloutSpans(unittest.TestCase):
             err._log_fp_cache.clear()
 
 
+class TestCpmiAttribution(unittest.TestCase):
+    class _FakeTokenizer:
+        def __init__(self, pieces):
+            self._pieces = pieces
+
+        def batch_decode(self, id_lists, skip_special_tokens=False, clean_up_tokenization_spaces=False):
+            return [self._pieces[int(xs[0])] for xs in id_lists]
+
+    def test_summarize_rollout_token_pmi_subword_merge_and_filter(self):
+        pieces = [
+            "<think>", " The", " sound", " of", " rev", "ving", " engine", " and", " car",
+            ".", " Option", " B", " seems", " 123", " likely", ".</think>", "<answer>", "B", "</answer>",
+        ]
+        # rev(-0.5) + ving(+3.0) => revving(+2.5); engine(+1.6); car(-1.3)
+        clean_lp = [-1.0] * len(pieces)
+        nomedia_lp = [-1.0] * len(pieces)
+        clean_lp[4], nomedia_lp[4] = -1.2, -0.7   # rev: -0.5
+        clean_lp[5], nomedia_lp[5] = -0.5, -3.5   # ving: +3.0 -> merged revving = +2.5
+        clean_lp[6], nomedia_lp[6] = -0.4, -2.0   # engine: +1.6
+        clean_lp[8], nomedia_lp[8] = -2.1, -0.8   # car: -1.3
+        # Answer token outside <think> must not leak into cues
+        clean_lp[17], nomedia_lp[17] = -0.1, -9.0
+
+        tok = self._FakeTokenizer(pieces)
+        s = summarize_rollout_token_pmi(list(range(len(pieces))), clean_lp, nomedia_lp, tok)
+        self.assertEqual(s["mode"], "cpmi")
+        self.assertTrue(s["has_think"])
+        grounded_words = [c["word"] for c in s["grounded_cues"]]
+        drift_words = [c["word"] for c in s["prior_drift_cues"]]
+        self.assertEqual(grounded_words, ["revving", "engine"])
+        self.assertAlmostEqual(s["grounded_cues"][0]["pmi"], 2.5, places=2)
+        self.assertEqual(drift_words, ["car"])
+        self.assertAlmostEqual(s["prior_drift_cues"][0]["pmi"], -1.3, places=2)
+        self.assertNotIn("option", grounded_words)
+        self.assertNotIn("think", grounded_words)
+
+    def test_assign_group_pmi_ranks_and_tag_format(self):
+        summaries = [
+            {"mode": "cpmi", "cue_pmi": 1.2, "grounded_cues": [{"word": "wind", "pmi": 3.4}], "prior_drift_cues": []},
+            {"mode": "cpmi", "cue_pmi": 2.9, "grounded_cues": [{"word": "snorts", "pmi": 6.1}], "prior_drift_cues": [{"word": "cat", "pmi": -1.1}]},
+            {"mode": "cpmi", "cue_pmi": 0.4, "grounded_cues": [], "prior_drift_cues": [{"word": "donkey", "pmi": -1.4}]},
+        ]
+        assign_group_pmi_ranks(summaries)
+        self.assertEqual([s["rank"] for s in summaries], [2, 1, 3])
+        self.assertEqual([s["group_size"] for s in summaries], [3, 3, 3])
+        tag1 = format_rollout_attention_tag(summaries[1])
+        self.assertEqual(
+            tag1,
+            "perceptual PMI: +2.90 nats (rank #1/3); media-grounded cues: snorts(+6.1); prior-only drift: cat(-1.1)",
+        )
+        tag2 = format_rollout_attention_tag(summaries[2])
+        self.assertIn("media-grounded cues: none", tag2)
+        self.assertIn("prior-only drift: donkey(-1.4)", tag2)
+
+    def test_has_telemetry_leakage_cpmi_terms(self):
+        self.assertTrue(has_telemetry_leakage("Perceptual PMI", "Higher score is better."))
+        self.assertTrue(has_telemetry_leakage("Cue Check", "Avoid prior-only drift words."))
+        self.assertTrue(has_telemetry_leakage("Grounded", "At least +2.0 nats on audio."))
+        self.assertTrue(has_telemetry_leakage("Ranking", "Must be rank #1/8."))
+        self.assertTrue(has_telemetry_leakage("Cues", "Lists media-grounded cues cleanly."))
+        self.assertFalse(has_telemetry_leakage("Acoustic Detail", "Correctly identifies the motorcycle revving before braking."))
+
+    def test_call1_cpmi_headers_and_leak_drop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "a.wav"
+            wav.write_bytes(b"RIFF0000WAVE")
+            rubric_jsonl = Path(tmp) / "rubrics.jsonl"
+            rubric_jsonl.write_text(json.dumps({
+                "id": "p3",
+                "audio_path": str(wav),
+                "modality": "audio",
+                "rubric": {
+                    "rubrics": [
+                        {"category": f"C{i}", "criterion": f"Crit {i}", "weight": 0.2}
+                        for i in range(1, 6)
+                    ]
+                },
+            }) + "\n")
+            captured = []
+            payload = {
+                "new_rubrics": [
+                    {"id": "N1", "title": "PMI Threshold", "description": "Perceptual PMI must exceed 2.0 nats.", "polarity": "positive"},
+                    {"id": "N2", "title": "Engine Cue", "description": "Distinguishes motorcycle revving from a car horn.", "polarity": "positive"},
+                ],
+                "judgments": {
+                    "S1": ["Yes"] * 8,
+                    "S2": ["Yes"] * 8,
+                    "S3": ["Yes"] * 8,
+                    "S4": ["Yes"] * 8,
+                    "S5": ["Yes"] * 8,
+                    "N1": ["Yes", "No"] * 4,
+                    "N2": ["Yes", "Yes", "No", "No", "Yes", "Yes", "No", "No"],
+                },
+            }
+
+            def _create(**kwargs):
+                msgs = kwargs["messages"]
+                captured.append(msgs)
+                if "Required Output (strict JSON" in msgs[1]["content"][-1]["text"]:
+                    text = json.dumps(payload)
+                else:
+                    text = json.dumps({"weights": [1.0]})
+                msg = types.SimpleNamespace(content=text)
+                return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg, finish_reason="stop")])
+
+            fake_client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=_create)))
+            comps = [[{"role": "assistant", "content": f"<think>T{i}</think><answer>A</answer>"}] for i in range(8)]
+            summaries = assign_group_pmi_ranks([
+                {
+                    "mode": "cpmi",
+                    "cue_pmi": 2.5 - i * 0.3,
+                    "mean_pmi": 0.6 - i * 0.1,
+                    "grounded_cues": [{"word": "revving", "pmi": 4.2}] if i < 4 else [],
+                    "prior_drift_cues": [{"word": "car", "pmi": -1.5}] if i >= 4 else [],
+                }
+                for i in range(8)
+            ])
+            kwargs_list = [{
+                "problem_id": "p3",
+                "problem": "What vehicle?",
+                "audio_path": str(wav),
+                "answer": "A",
+                "rollout_attention_summary": summaries[i],
+            } for i in range(8)]
+
+            rr._rubric_path_loaded = None
+            rr._score_cache.clear()
+            err._log_fp_cache.clear()
+            with mock.patch.object(err, "_get_client", return_value=fake_client), \
+                 mock.patch.object(rr, "_get_client", return_value=fake_client):
+                rewards = err.evolving_rubric_reward(
+                    completions=comps,
+                    kwargs_list=kwargs_list,
+                    reward_weight=1.0,
+                    rubric_path=str(rubric_jsonl),
+                    rubric_judge_model="Qwen3-Omni-30B-A3B-Instruct",
+                    evolving_topk=3,
+                    evolving_max_new=2,
+                    evolving_system_prompt_path=str(REPO_ROOT / "data" / "evolving_rubric_system_prompt.md"),
+                    output_dir=tmp,
+                )
+            self.assertEqual(len(rewards), 8)
+            call1_txt = captured[0][1]["content"][-1]["text"]
+            call2_txt = captured[1][1]["content"][-1]["text"]
+            self.assertIn(ROLLOUT_CPMI_GUIDE, call1_txt)
+            self.assertIn("perceptual PMI: +2.50 nats (rank #1/8)", call1_txt)
+            self.assertIn("media-grounded cues: revving(+4.2)", call1_txt)
+            self.assertIn("prior-only drift: car(-1.5)", call1_txt)
+            self.assertNotIn("perceptual pmi", call2_txt.lower())
+
+            rec = json.loads((Path(tmp) / "evolving_rubrics.jsonl").read_text().strip().splitlines()[-1])
+            self.assertNotIn("N1", rec["kept_ids"])
+            self.assertEqual(rec["kept_ids"], ["N2"])
+            self.assertEqual(rec["n_telemetry_leak_dropped"], 1)
+            for fp in err._log_fp_cache.values():
+                fp.close()
+            err._log_fp_cache.clear()
+
+
 class TestWiringAndLaunchScript(unittest.TestCase):
     def test_grpo_and_trainer_wire_spacetime_pid(self):
         grpo_src = (REPO_ROOT / "src" / "omni_r1" / "grpo.py").read_text()
         trainer_src = (REPO_ROOT / "src" / "omni_r1" / "trainer" / "grpo_trainer.py").read_text()
         for flag in (
             "use_spacetime_pid",
+            "spacetime_pid_mode",
             "bottleneck_layer",
             "qk_layers",
             "focus_keep_frac",
@@ -680,9 +843,11 @@ class TestWiringAndLaunchScript(unittest.TestCase):
             "audio_segments",
         ):
             self.assertIn(flag, grpo_src)
+        self.assertIn("extract_rollout_cpmi_summaries", trainer_src)
         self.assertIn("extract_student_bottleneck_inputs", trainer_src)
         self.assertIn("decode_intuition_from_bottleneck", trainer_src)
         self.assertIn('kw["spacetime_pid_intuition"]', trainer_src)
+        self.assertIn('spacetime_pid/cue_pmi_mean', trainer_src)
 
     def test_accuracy_reward_skips_ref_generate(self):
         import importlib
@@ -720,16 +885,17 @@ class TestWiringAndLaunchScript(unittest.TestCase):
             env = {**os.environ, **env_extra}
             proc = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=True)
             self.assertIn("--use_spacetime_pid true", proc.stdout)
-            self.assertIn("--spacetime_pid_mode rollout_spans", proc.stdout)
+            self.assertIn("--spacetime_pid_mode cpmi", proc.stdout)
             self.assertIn("--audio_segments 3", proc.stdout)
             self.assertIn("--stage1_acc_weight 0.9", proc.stdout)
             self.assertIn("--stage1_format_weight 0.1", proc.stdout)
             self.assertIn("--rubric_weight 0.5", proc.stdout)
             self.assertIn("--overthinking_weight 0.15", proc.stdout)
 
-        env_legacy = {**os.environ, "DRY_RUN": "1", "GEMINI_API_KEY": "dummy", "SPACETIME_PID_MODE": "legacy_text"}
-        proc_legacy = subprocess.run(["bash", str(script)], env=env_legacy, capture_output=True, text=True, check=True)
-        self.assertIn("--spacetime_pid_mode legacy_text", proc_legacy.stdout)
+        for override in ("rollout_spans", "legacy_text"):
+            env_ov = {**os.environ, "DRY_RUN": "1", "GEMINI_API_KEY": "dummy", "SPACETIME_PID_MODE": override}
+            proc_ov = subprocess.run(["bash", str(script)], env=env_ov, capture_output=True, text=True, check=True)
+            self.assertIn(f"--spacetime_pid_mode {override}", proc_ov.stdout)
 
 
 if __name__ == "__main__":

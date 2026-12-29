@@ -33,17 +33,22 @@
 
 ## ✨ Branch: `spacetime-pid-based-on-AudioRubric`
 
-This branch starts from the clean **AudioRubrics** codebase (`evolving_rubric_reward`: fast Call 1 returning `new_rubrics + judgments` + lean Call 2 returning scalar weights + static fallback) and defaults `--use_spacetime_pid true` to **Form II (`--spacetime_pid_mode rollout_spans`)**: per-rollout, **semantics-free** causal `<think> → media` attention telemetry attached to each candidate header `T1..T8` — eliminating `Lab696`'s weak-layer decoded-text pollution while running in a single early-stopped `no_grad` forward (zero `ref_model.generate()` calls).
+This branch starts from the clean **AudioRubrics** codebase (`evolving_rubric_reward`: fast Call 1 returning `new_rubrics + judgments` + lean Call 2 returning scalar weights + static fallback) and defaults `--use_spacetime_pid true` to **Token-Level Conditional PMI Attribution (`--spacetime_pid_mode cpmi`)** — a single-equation, zero-module white-box attribution signal passed to the Judge header `T1..T8`:
+
+$$\text{PMI}_M(y_{i,t}) = \log P_\theta(y_{i,t} \mid x, M, y_{<t}) - \log P_\theta(y_{i,t} \mid x_{\setminus M}, y_{<t})$$
+
+Inspired by **M3ID** (CVPR 2024, null-media mutual-information contrast), **MIRAGE CTI** (EMNLP 2024, context-sensitive token identification), **VPPO / PAPO** (log-prob gap for sparse perception-critical tokens), and **hybrid white-box + black-box judging** (*Gaming the Judge* / *Beyond the Surface*), `cpmi` directly shows the Judge *which* words inside each rollout were triggered by perceiving the media versus text priors, while reminding the Judge that `+` PMI proves *sensitivity*, NOT *accuracy*.
 
 ### What Is Added
-- **Form II (`--spacetime_pid_mode rollout_spans`, default) in `src/omni_r1/bottleneck.py` & `src/omni_r1/trainer/grpo_trainer.py`**:
-  - Extracts exact post-RoPE causal `<think> → prefix` attention (BOS and initial `k_sink=2` audio sinks + massive-activation norms removed) across `L_qk` in **one** early-stopped `no_grad` forward inside `unwrap_model_for_generation(model)`.
-  - Produces **zero** Student-decoded semantic words per rollout: only attended time ranges / normalized spatial boxes + share (%), total non-sink media reliance (%) vs text tokens, focus sharpness (`sharp | moderate | diffuse`), cross-head agreement, and Omni `(visual%, audio%)` modality share.
-  - Injects each rollout's tag onto its own `--- T{i} [...] ---` header in Call 1 (Call 2 stays lean) and runs a programmatic leakage filter (`has_telemetry_leakage`) dropping any Judge-authored rubric that references internal telemetry terms.
-- **Legacy Paradigm I ablation (`--spacetime_pid_mode legacy_text`)**:
-  - Retains the prompt-level `L_mid` hidden-state decoding path (`z_all`, `audio_timeline`, `z_focus`, `z_v`, `z_a`, `z_speech`) on frozen `ref_model` for controlled ablation only.
+- **Default: Token-Level C-PMI (`--spacetime_pid_mode cpmi`) in `src/omni_r1/bottleneck.py` & `src/omni_r1/trainer/grpo_trainer.py`**:
+  - **Zero extra clean forward & zero `generate()` calls**: reuses `per_token_logps` from the main training forward and adds only **one short text-only `no_grad` forward** (`x_{\setminus M}` drops media tokens/BOS/EOS and skips audio/vision encoders; `~284 ms` for all `G=8` rollouts on `Qwen2.5-Omni-7B`).
+  - **Length-neutral scoring**: merges subword pieces inside `<think>`, strips XML tags / digits / closed-class boilerplate, reports `cue_pmi` (mean top-5 positive content-word PMI + group rank `#R/G`), `media-grounded cues`, and `prior-only drift` words.
+  - Injects each rollout's tag onto its own `--- T{i} [...] ---` header in Call 1 (Call 2 stays lean) and runs `has_telemetry_leakage` to drop any Judge-authored rubric referencing PMI/telemetry terms.
+- **Controlled Ablation Modes**:
+  - `--spacetime_pid_mode rollout_spans`: Form II causal `<think> → media` attention spans + reliance (retained for ablation; empirical audit on `Qwen2.5-Omni-7B` showed 94% `diffuse`, $1/\text{len}$ bias, and `0.976` span homogenization).
+  - `--spacetime_pid_mode legacy_text`: Paradigm I prompt-level `L_mid` hidden-state decoding (`z_all`, `audio_timeline`, `z_focus`, `z_v`, `z_a`, `z_speech`) on frozen `ref_model`.
 - **Real-training-aligned verification script (`scripts/verify_form2_transferable.py`)**:
-  - Evaluates `A0_baseline` vs `A2_form2` vs `A3_shuffled` (and optional `A1_legacy_text`) on real `Qwen2.5-Omni-7B` `G=8` rollouts and the real Judge endpoint using exact production `_evolve_one_prompt`, checking 4 objective gates (`zero_disc_rate`, zero raw telemetry leak, within-group correlation with counterfactual acoustic grounding `ΔlogP(y|audio) - logP(y|muted)`, and extraction latency).
+  - Evaluates `A0_baseline` vs `A2_form2` (`cpmi` default or `rollout_spans`) vs `A3_shuffled` (and optional `A1_legacy_text`) on real `Qwen2.5-Omni-7B` `G=8` rollouts and the real Judge endpoint using exact production `_evolve_one_prompt`, checking 4 objective gates (`zero_disc_rate`, zero raw telemetry leak, within-group correlation with independent mel-floor muted counterfactual top-5 `<think>` token gain, and extraction latency `< 500 ms`).
 - **Local `30B-Omni` / vLLM (`JUDGE_BACKEND=openai`) hardening**:
   - Explicit `max_tokens=8192` (`JUDGE_MAX_TOKENS`; start vLLM with `--max-model-len 32768`), optional `JUDGE_DISABLE_THINKING=true`, `<think>...</think>` stripping before JSON parsing, temperature escalation across retries `(0.0, 0.2, 0.4, 0.6)`, and no resend on timeout (`JUDGE_TIMEOUT=120`, 1.5x for Call 1).
 - **Default reward weights**: `(accuracy=0.9, format=0.1, evolving_rubric=0.5, overthinking=0.15)`.
@@ -51,16 +56,18 @@ This branch starts from the clean **AudioRubrics** codebase (`evolving_rubric_re
 ### Quick Launch
 
 ```bash
-# 1. Recommended gate: verify Form II on real Student + real Judge BEFORE full training
+# 1. Recommended gate: verify C-PMI on real Student + real Judge BEFORE full training
 JUDGE_BACKEND=openai OPENAI_BASE_URL=http://127.0.0.1:8000/v1 \
   RUBRIC_JUDGE_MODEL=Qwen3-Omni-30B-A3B-Instruct \
   python3 scripts/verify_form2_transferable.py \
     --model_path /path/to/Qwen2.5-Omni-7B \
     --dataset_json /path/to/avqa/train_with_rubrics.json \
     --rubric_path /path/to/rubrics_avqa_train.jsonl \
-    --num_samples 24 --target_all_correct 12
+    --spacetime_pid_mode cpmi \
+    --num_samples 24 --target_all_correct 12 \
+    --out_dir train_logs/verify_cpmi
 
-# 2. Training (Form II default: --spacetime_pid_mode rollout_spans)
+# 2. Training (default: --spacetime_pid_mode cpmi)
 JUDGE_BACKEND=openai OPENAI_BASE_URL=http://127.0.0.1:8000/v1 \
   RUBRIC_JUDGE_MODEL=Qwen3-Omni-30B-A3B-Instruct \
   JUDGE_MAX_TOKENS=8192 JUDGE_DISABLE_THINKING=false \
