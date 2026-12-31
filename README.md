@@ -31,6 +31,52 @@
 
 <img src="assets/overview.png" width="100%" />
 
+## ✨ Branch: `heard-negative-rubric`
+
+Single-principle multimodal negative-rubric RL (**"可以听错，但没听到的不能说"** — *Mishearing is allowed, but saying what wasn't heard is forbidden*):
+
+1. **Generate**: Sample `G=8` rollouts per question (unchanged).
+2. **Tag Clauses (`4swap_max`, Question-Free)**: Split each rollout's `<think>` into clauses and score them under a neutral media-only prefix KV cache (`[<MEDIA>, "Describe ..."]`, **zero question, zero options**):
+   $$\text{heard}(c) := \ell(c \mid M) > \max_{k=1..K} \ell(c \mid M'_k) \quad (K = 4)$$
+   Zero magic threshold hyperparameter: under null exchangeability (pure fabrication / logical filler), false-`HEARD` probability is strictly $1/(K+1)=20\%$.
+   - **Gate-1 Sanity Check (`N=300` AVQA 4-choice sound-name questions, `Qwen2.5-Omni-7B`, random = `25.00%`)**:
+     - Raw $\log P(c\mid M)$: `43.00%` | No-audio contrast: `47.33%` | 1-swap clause contrast: `59.00%` | 3-swap mean: `61.00%` | **4-swap mean: `63.67%` (2.55× random)**.
+     - `4swap_max` binary calibration: True Sound $\to$ `HEARD` **`78.0%`**, Near Distractor $\to$ `HEARD` **`39.6%`**, Unrelated Fabrication $\to$ `HEARD` **`22.3%`** (**`77.7%` caught as `NOT_HEARD`**), Logic Filler $\to$ `HEARD` **`17.3%`**.
+3. **Write Rubrics & Score (1 Single Judge Call per Question)**: Judge perceives raw media `M` + reads `T1..T8` with binary `[HEARD]`/`[NOT_HEARD]` (or `[SEEN]`/`[PERCEIVED]`) tags as reference only. Writes `0..3` negative rubrics **only** for affirmative perceptual claims that are `[NOT_HEARD]` AND absent from `M` (forgiving `[HEARD]` mishearings, exclusions, and pure deductions). Every violation requires a **verbatim quote verified in Python**.
+4. **Reward**: No `--rubric_path`, no `format` / `overthinking` clutter:
+   $$R_r = R_{\text{acc}, r} - 0.5 \cdot \frac{\text{violated\_fixed}_r + \sum_j \text{verified\_neg}_{j,r}}{1 + N_{\text{active\_neg}}}$$
+
+### Quick Commands
+
+```bash
+# Gate 2: A/B/C rubric comparison (no_tags vs true_tags vs shuffled_tags) on real 30B-Omni Judge
+JUDGE_BACKEND=openai OPENAI_BASE_URL=http://127.0.0.1:8000/v1 \
+  RUBRIC_JUDGE_MODEL=Qwen3-Omni-30B-A3B-Instruct \
+  JUDGE_MAX_TOKENS=8192 JUDGE_DISABLE_THINKING=false \
+  python3 scripts/verify_gate2_heard_rubrics.py \
+    --model_path /path/to/Qwen2.5-Omni-7B \
+    --dataset_json /path/to/avqa/train.json \
+    --num_samples 24 --target_all_correct 12 \
+    --heard_swap_k 4 --out_dir train_logs/gate2_heard_rubric
+
+# Gate 3: Training (no --rubric_path required)
+JUDGE_BACKEND=openai OPENAI_BASE_URL=http://127.0.0.1:8000/v1 \
+  RUBRIC_JUDGE_MODEL=Qwen3-Omni-30B-A3B-Instruct \
+  JUDGE_MAX_TOKENS=8192 JUDGE_DISABLE_THINKING=false \
+  MODEL_PATH=/path/to/Qwen2.5-Omni-7B \
+  bash scripts/run_heard_rubric.sh
+
+# Evaluate Accuracy + Fabrication Rate (编造率)
+JUDGE_BACKEND=openai OPENAI_BASE_URL=http://127.0.0.1:8000/v1 \
+  RUBRIC_JUDGE_MODEL=Qwen3-Omni-30B-A3B-Instruct \
+  python3 scripts/eval/eval_fabrication_rate.py \
+    --model_path /path/to/checkpoint \
+    --dataset_json /path/to/eval.jsonl \
+    --out_dir train_logs/eval_fabrication
+```
+
+---
+
 ## ✨ Branch: `spacetime-pid-based-on-AudioRubric`
 
 This branch starts from the clean **AudioRubrics** codebase (`evolving_rubric_reward`: fast Call 1 returning `new_rubrics + judgments` + lean Call 2 returning scalar weights + static fallback) and defaults `--use_spacetime_pid true` to **Token-Level Conditional PMI Attribution (`--spacetime_pid_mode cpmi`)** — a single-equation, zero-module white-box attribution signal passed to the Judge header `T1..T8`:

@@ -39,6 +39,7 @@ from omni_r1.load_datasets import MultiModalQADataset, VideoR1Dataset
 from omni_r1.reward import accuracy_reward, format_reward, stage2_accuracy_reward, overthinking_penalty_reward
 from omni_r1.rubric_reward import rubric_reward
 from omni_r1.evolving_rubric_reward import evolving_rubric_reward
+from omni_r1.heard_rubric import heard_rubric_reward
 from omni_r1.teacher_rubric import teacher_rubric_reward
 from omni_r1.trainer.grpo_trainer import Qwen2VLGRPOTrainer
 from omni_r1.trainer.sampler import GroupSampler
@@ -365,6 +366,13 @@ class GRPOScriptArguments:
         default=3,
         metadata={"help": "Number of temporal windows for segmented audio_timeline readout."},
     )
+    heard_swap_k: Optional[int] = field(
+        default=4,
+        metadata={
+            "help": "Number of swapped media clips K for question-free K-swap-max "
+                    "[HEARD]/[NOT_HEARD] clause tagging in heard_rubric."
+        },
+    )
 
 
 reward_funcs_registry = {
@@ -373,6 +381,7 @@ reward_funcs_registry = {
     "stage2_accuracy": stage2_accuracy_reward,
     "rubric": rubric_reward,
     "evolving_rubric": evolving_rubric_reward,
+    "heard_rubric": heard_rubric_reward,
     "teacher_rubric": teacher_rubric_reward,
     "overthinking": overthinking_penalty_reward,
 }
@@ -447,6 +456,16 @@ def main(script_args, training_args, model_args):
                 evolving_system_prompt_path=script_args.evolving_system_prompt_path,
                 evolving_uniform_weights=script_args.evolving_uniform_weights,
                 evolving_call_every=script_args.evolving_call_every,
+                output_dir=training_args.output_dir,
+            )
+        elif func == "heard_rubric":
+            partial_func = partial(
+                reward_funcs_registry[func],
+                reward_weight=script_args.rubric_weight,
+                rubric_judge_model=script_args.rubric_judge_model,
+                rubric_workers=script_args.rubric_workers,
+                rubric_judge_reasoning=script_args.rubric_judge_reasoning,
+                max_neg=script_args.evolving_max_new,
                 output_dir=training_args.output_dir,
             )
         elif func == "teacher_rubric":

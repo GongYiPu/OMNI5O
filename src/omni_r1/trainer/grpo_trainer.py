@@ -74,6 +74,8 @@ from omni_r1.bottleneck import (
 from omni_r1.evidence import (
     QKRecorder, StopForward, audio_token_counts, build_token_meta, question_positions, rollout_cards,
 )
+from omni_r1.heard_rubric import MediaKVRingBuffer, tag_rollout_clauses_4swap
+from omni_r1.rubric_reward import _media_of
 from omni_r1.load_datasets.avqa import PROMPTS
 
 # Regex to extract <description>...</description> content from stage-1 completions
@@ -609,6 +611,17 @@ class Qwen2VLGRPOTrainer(Trainer):
                 f"k_sink={self.spacetime_pid_k_sink}, audio_segments={self.spacetime_pid_audio_segments}, "
                 f"speech_probe={self.spacetime_pid_speech_probe}, max_tokens={self.spacetime_pid_max_tokens}"
             )
+
+        # Single-principle heard_rubric: K-swap-max question-free clause tagging.
+        self.use_heard_rubric = any(
+            (getattr(rf, "__name__", None) or getattr(getattr(rf, "func", None), "__name__", ""))
+            == "heard_rubric_reward"
+            for rf in self.reward_funcs
+        )
+        self.heard_swap_k = max(1, int(getattr(script_args, "heard_swap_k", 4) or 4))
+        self._heard_kv_ring = MediaKVRingBuffer(k_swaps=self.heard_swap_k) if self.use_heard_rubric else None
+        if self.use_heard_rubric:
+            print(f"[heard_rubric] enabled: k_swaps={self.heard_swap_k} (rank-1 order statistic)")
 
         # Audio-SR1: stage-2 text-only rollout config
         self.use_sr1 = bool(getattr(script_args, "use_sr1", False))
@@ -1788,7 +1801,11 @@ class Qwen2VLGRPOTrainer(Trainer):
         device = self.accelerator.device
         bottleneck_state = None
         rollout_attention_summaries = None
+        heard_clause_tags = None
         want_spacetime_pid = self.use_spacetime_pid and len(inputs) == 1 and (
+            len(audio_inputs) == 1 or len(image_inputs) >= 1 or len(video_inputs) == 1
+        )
+        want_heard_rubric = self.use_heard_rubric and len(inputs) == 1 and (
             len(audio_inputs) == 1 or len(image_inputs) >= 1 or len(video_inputs) == 1
         )
 
@@ -1827,6 +1844,33 @@ class Qwen2VLGRPOTrainer(Trainer):
                     torch.cat([prompt_mask, completion_mask.to(prompt_mask.dtype)], dim=1),
                     prompt_inputs, prompt_length, completion_mask, inputs, data_process_kwargs[0],
                 )
+
+            if want_heard_rubric and self._heard_kv_ring is not None:
+                try:
+                    decoded_for_tags = self.processing_class.batch_decode(
+                        completion_ids, skip_special_tokens=True
+                    )
+                    h_media_path, h_kind = _media_of(inputs[0])
+                    heard_clause_tags = tag_rollout_clauses_4swap(
+                        unwrapped_model,
+                        self.processing_class,
+                        decoded_for_tags,
+                        h_media_path,
+                        kind=h_kind,
+                        ring_buffer=self._heard_kv_ring,
+                        dataset=self.train_dataset,
+                        k_swaps=self._heard_kv_ring.k_swaps,
+                    )
+                    total_cl = sum(len(cl) for cl in heard_clause_tags)
+                    heard_cl = sum(1 for cl in heard_clause_tags for it in cl if it.get("heard"))
+                    if total_cl > 0:
+                        self._metrics["heard_rubric/heard_clause_ratio"].append(
+                            heard_cl / float(total_cl)
+                        )
+                        print(f"[heard_rubric] tagged {heard_cl}/{total_cl} clauses HEARD (k={self._heard_kv_ring.k_swaps})")
+                except Exception as e:
+                    print(f"[heard_rubric] clause tagging fallback (untagged): {type(e).__name__}: {e}")
+                    heard_clause_tags = None
 
             if want_spacetime_pid:
                 if self.spacetime_pid_mode == "cpmi":
@@ -2075,6 +2119,8 @@ class Qwen2VLGRPOTrainer(Trainer):
                     kw["rollout_attention_summary"] = rollout_attention_summaries[j]
                 if spacetime_pid_intuition is not None:
                     kw["spacetime_pid_intuition"] = spacetime_pid_intuition
+                if heard_clause_tags is not None and j < len(heard_clause_tags):
+                    kw["heard_clause_tags"] = heard_clause_tags[j]
 
             output_reward_func = reward_func(
                 completions=completions,
